@@ -71,24 +71,12 @@ for TARGET in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
     cp "$REPO_DIR/LICENSE" "$STAGE/LICENSE"
     cp "$REPO_DIR/README.md" "$STAGE/README.md"
     cp -R "$REPO_DIR/relay/pi-command-bridge" "$STAGE/relay/pi-command-bridge"
-    for WRAPPER in \
-        common.sh \
-        herdr-mobile-relay-service.sh \
-        install-service.sh \
-        install-systemd-user-service.sh \
-        native-install-transaction.sh \
-        plugin-on-event.sh \
-        pi-commands.sh \
-        service.sh \
-        setup-link.sh \
-        setup.sh \
-        stable-setup.sh \
-        stable-teardown.sh \
-        start.sh \
-        uninstall.sh \
-        uninstall-service.sh \
-        uninstall-systemd-user-service.sh; do
-        cp "$REPO_DIR/relay/$WRAPPER" "$STAGE/relay/$WRAPPER"
+    cp -R "$REPO_DIR/relay/gateway-bundle" "$STAGE/relay/gateway-bundle"
+    for WRAPPER in "$REPO_DIR"/relay/*.sh; do
+        case "${WRAPPER##*/}" in
+            dev-tunnel.sh|dev-pi-commands.sh|open-plugin-pane.sh|plugin-build.sh) continue ;;
+        esac
+        cp "$WRAPPER" "$STAGE/relay/"
     done
     "$WORK_DIR/release-tool" release-manifest "$STAGE" "$VERSION" "$REVISION" "$TARGET" >/dev/null
     # This host tool cannot execute cross-built binaries; native CI verifies each extracted executable.

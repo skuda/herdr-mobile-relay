@@ -16,13 +16,13 @@ Read `README.md` and `QUICKSTART.md` before changing behavior. `docs/` holds the
 - Go 1.27.3: `make go-check` (gofmt, vet, tests, race detector).
 - Shell scripts and the Pi bridge: `make shell-check`.
 - Frontend (Bun 1.4.4, Node 26.13.0): `make frontend-check` (lint, svelte-check, unit tests, build, size budget); browser tests with `make frontend-browser`.
-- Mobile harness: `make mobile-ci-check`; unit groups with `MOBILE_UNIT_FILTER='<regex>' bun run --cwd tests/mobile test:unit`.
+- Mobile harness: `make mobile-ci-check`; unit groups with `MOBILE_UNIT_FILTER='<regex>' make mobile-unit-check`.
 - If you change a test file, run it and iterate until it passes.
 
 ## Generated files
 
 - `web/` is the committed release bundle. Never edit it by hand: `make web-release` bumps `frontend/build-versions.json`, builds the frontend and replaces `web/`. `frontend/dist` and `web/` must stay identical.
-- The initial payload has a 170 KiB gzip budget (`frontend/scripts/check-size.mjs`). Dependency upgrades alone can exceed it.
+- `frontend/scripts/check-size.mjs` enforces the initial payload's gzip budget. Raise it only by a measured amount, with a comment; dependency upgrades alone can exceed it.
 - Update `go.sum` with `go mod tidy`, not by hand.
 
 ## Code

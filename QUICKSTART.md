@@ -50,6 +50,8 @@ tabs retain it without redeeming it and direct you to the installed app, which
 prevents a disposable Safari tab from consuming the invitation. To use the tab
 itself as a device, choose **Pair this browser instead** in Settings. Each printed
 link pairs one phone within ten minutes; print it again for the next phone.
+If the app is already installed, use **Scan QR Code** inside it instead of the
+system camera.
 
 Keep the pane open for a foreground Quick Start; Ctrl-C stops its relay. An
 installed background service keeps running. A new temporary tunnel gets a new
@@ -61,9 +63,9 @@ Run an agent in Herdr or tap **＋** in the phone app. You can inspect output,
 send prompts, answer approvals and plan questions, upload images, and manage the
 agent lifecycle.
 
-For Pi, enable **Settings → Pi Integration** for its computer, then run `/reload`
-in Pi or restart it. This is off until a controller enables it; the relay keeps
-owned copies current after updates. The CLI alternative is
+For Pi, search Settings for **Pi Integration** and enable it for its computer.
+Then run `/reload` in Pi or restart it. This is off until a controller enables
+it; the relay keeps owned copies current after updates. The CLI alternative is
 `bash relay/setup.sh --pi-install [agent-dir]`.
 
 On hosts with a published Piper runtime, setup downloads the engine and the
@@ -135,10 +137,23 @@ changes, the full action list, teardown, and uninstall.
 - **Temporary URL fails:** rerun Quick Start for a fresh hostname.
 - **Gateway registration times out:** check `HERDR_GATEWAY_URL` and outbound
   HTTPS access; `curl -s localhost:8375/healthz` reports `gateway.registered`.
-- **App still shows the previous release after the relay updates:** open Settings,
-  choose **Check for Updates**, then **Load Update**. A separately hosted app
-  must be published by its configured deployment-owner relay first.
+- **App still shows the previous release after the relay updates:** in Settings,
+  find **Check for Updates** under Updates, then choose **Load Update**.
+  A separately hosted app must be published by its configured deployment-owner
+  relay first.
 - **Need the stable QR again:** invoke `setup-link`.
 - **Need relay log filtering:** see [Cloudflare tunnel logging](docs/cloudflare-tunnel.md#relay-logging).
 
 [README.md](README.md) indexes the rest of the documentation.
+
+## Add herdr-core
+
+To reach agents in herdr-app as well as the TUI, follow the
+[second-relay setup](docs/herdr-core.md): use `HERDR_RELAY_BACKEND=hc make
+stable-setup`, or `HERDR_RELAY_BACKEND=hc bash relay/tailscale-setup.sh`, to
+install and pair a separate background service without changing the TUI relay.
+Core and [Rex](docs/rex.md) setup install Conversation hooks when the shared
+release is installed. Restart the affected agents, then use
+`herdr-mobile-relay agent-hooks status` to check for stale hooks. If setup
+could not install them, run `herdr-mobile-relay agent-hooks install` from the
+installed release.

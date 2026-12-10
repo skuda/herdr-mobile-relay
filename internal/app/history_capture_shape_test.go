@@ -41,7 +41,7 @@ func TestIneligibleHistoryShapesSkipGeometryAndAttempts(t *testing.T) {
 				request.Resized = true
 			}
 			for range 5 {
-				_, err := s.executeHistoryRead(context.Background(), request, func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+				_, err := s.executeHistoryRead(context.Background(), request, func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 					return herdr.PaneRead{Content: []byte(capturePage("A", "B"))}, nil
 				})
 				if err != nil {

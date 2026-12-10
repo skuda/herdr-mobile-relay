@@ -204,13 +204,6 @@ legacy_root_entry_allowed() {
         config:device-auth|config:push|config:cloudflared)
             [ -d "$entry_path" ] && [ ! -L "$entry_path" ]
             ;;
-        cache:activity.jsonl|cache:activity.tombstones|cache:post-install.sh|cache:post-install.log|\
-        cache:approval-verification*|cache:notification-approval-fix-test-*)
-            [ -f "$entry_path" ] && [ ! -L "$entry_path" ]
-            ;;
-        cache:claude-history|cache:uploads|cache:push)
-            [ -d "$entry_path" ] && [ ! -L "$entry_path" ]
-            ;;
         *)
             return 1
             ;;
@@ -223,20 +216,12 @@ validate_legacy_root() {
     [ -d "$legacy_root" ] && [ ! -L "$legacy_root" ] || return 1
     [ -z "$(find "$legacy_root" -type l -print -quit)" ] || return 1
     found=false
-    cache_state=false
-    cache_waiter_script=false
-    cache_waiter_log=false
     for legacy_entry in "$legacy_root"/* "$legacy_root"/.[!.]* "$legacy_root"/..?*; do
         [ -e "$legacy_entry" ] || continue
         legacy_name=${legacy_entry##*/}
         [ "$legacy_name" != ".herdr-mobile-relay-installation" ] || continue
         legacy_root_entry_allowed "$root_kind" "$legacy_name" "$legacy_entry" || return 1
         found=true
-        case "$legacy_name" in
-            activity.jsonl|claude-history|uploads) cache_state=true ;;
-            post-install.sh) cache_waiter_script=true ;;
-            post-install.log) cache_waiter_log=true ;;
-        esac
     done
     [ "$found" = true ] || return 1
     if [ "$root_kind" = config ]; then
@@ -245,10 +230,6 @@ validate_legacy_root() {
         [ -n "$legacy_env" ] || [ ! -f "$legacy_root/.env" ] || legacy_env="$legacy_root/.env"
         [ -n "$legacy_env" ] || return 1
         grep -q '^HERDR_RELAY_TOKEN=' "$legacy_env" || return 1
-    elif [ "$root_kind" = cache ]; then
-        [ "$cache_state" = true ] ||
-            { [ "$cache_waiter_script" = true ] && [ "$cache_waiter_log" = true ]; } ||
-            return 1
     fi
 }
 
@@ -277,9 +258,9 @@ write_install_sentinel() {
             fatal "installation root is not a directory: $sentinel_root"
         if [ -n "$(find "$sentinel_root" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
             case "$root_kind" in
-                config|cache)
+                config)
                     validate_legacy_root "$sentinel_root" "$root_kind" ||
-                        fatal "refusing to claim nonempty directory without a validated Python 0.8.6 layout: $sentinel_root"
+                        fatal "refusing to claim nonempty directory without a validated relay config layout: $sentinel_root"
                     ;;
                 *)
                     fatal "refusing to claim nonempty directory without an ownership sentinel: $sentinel_root"
@@ -304,39 +285,49 @@ prepare_install_roots() {
     release_root=$1
     config_root=$2
     cache_root=$3
-    legacy_cache="$HOME/.cache/herdr-mobile-relay"
 
     write_install_sentinel "$release_root" new
     write_install_sentinel "$config_root" config
+    write_install_sentinel "$cache_root" new
+}
 
-    if [ "$cache_root" != "$legacy_cache" ] &&
-       [ -d "$legacy_cache" ] &&
-       [ ! -e "$legacy_cache/.herdr-mobile-relay-installation" ]; then
-        validate_legacy_root "$legacy_cache" cache ||
-            fatal "legacy Python cache has unexpected contents: $legacy_cache"
-        if [ -e "$cache_root" ]; then
-            [ -d "$cache_root" ] || fatal "cache destination is not a directory: $cache_root"
-            if [ -n "$(find "$cache_root" -mindepth 1 -maxdepth 1 -print -quit)" ] &&
-               [ ! -f "$cache_root/.herdr-mobile-relay-installation" ]; then
-                validate_legacy_root "$cache_root" cache ||
-                    fatal "cannot migrate the Python cache into unowned destination: $cache_root"
-            fi
-        else
-            mkdir -p "$cache_root"
-        fi
-        for legacy_entry in "$legacy_cache"/* "$legacy_cache"/.[!.]* "$legacy_cache"/..?*; do
-            [ -e "$legacy_entry" ] || continue
-            legacy_name=${legacy_entry##*/}
-            [ ! -e "$cache_root/$legacy_name" ] ||
-                fatal "legacy Python cache entry already exists at destination: $legacy_name"
-            mv "$legacy_entry" "$cache_root/$legacy_name" ||
-                fatal "could not migrate legacy Python cache entry: $legacy_name"
-        done
-        rmdir "$legacy_cache" ||
-            fatal "could not remove migrated legacy Python cache root"
-        info "Migrated Python cache from $legacy_cache to $cache_root"
+resolve_install_roots() {
+    case "${HERDR_RELAY_BACKEND:-herdr}" in
+        herdr) instance=herdr-mobile-relay ;;
+        hc|rex) instance="herdr-mobile-relay-$HERDR_RELAY_BACKEND" ;;
+        *) fatal "HERDR_RELAY_BACKEND must be herdr, hc or rex" ;;
+    esac
+    if [ -n "${HERDR_RELAY_ENV:-}" ]; then
+        config_root=$(dirname "$HERDR_RELAY_ENV")
+    elif [ "$instance" != herdr-mobile-relay ]; then
+        config_root="${XDG_CONFIG_HOME:-$HOME/.config}/$instance"
+    else
+        config_root=${HERDR_PLUGIN_CONFIG_DIR:-"${XDG_CONFIG_HOME:-$HOME/.config}/herdr-mobile-relay"}
     fi
-    write_install_sentinel "$cache_root" cache
+    cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/$instance"
+}
+
+manifest_field() {
+    sed -n "s/^[[:space:]]*\"$2\":[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$1" | head -1
+}
+
+refuse_downgrade() {
+    [ "${ALLOW_DOWNGRADE:-}" != 1 ] || return 0
+    current="$release_root/current"
+    [ -e "$current" ] || [ -L "$current" ] || return 0
+    installed_version=$(manifest_field "$current/release-manifest.json" version 2>/dev/null)
+    printf '%s\n' "$installed_version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' ||
+        fatal "could not determine the current release version; set ALLOW_DOWNGRADE=1 to proceed"
+    if awk -v next_version="$version" -v current_version="$installed_version" 'BEGIN {
+        split(next_version, next_parts, ".")
+        split(current_version, current_parts, ".")
+        for (i = 1; i <= 3; i++)
+            if (next_parts[i] + 0 != current_parts[i] + 0)
+                exit !(next_parts[i] + 0 < current_parts[i] + 0)
+        exit 1
+    }'; then
+        fatal "refusing to downgrade from $installed_version to $version; set ALLOW_DOWNGRADE=1 to proceed"
+    fi
 }
 
 main() {
@@ -360,12 +351,8 @@ main() {
     tag="v$version"
     release_root=${INSTALL_ROOT:-"${XDG_DATA_HOME:-$HOME/.local/share}/herdr-mobile-relay"}
     shim_dir=${BIN_DIR:-"$HOME/.local/bin"}
-    if [ -n "${HERDR_RELAY_ENV:-}" ]; then
-        config_root=$(dirname "$HERDR_RELAY_ENV")
-    else
-        config_root=${HERDR_PLUGIN_CONFIG_DIR:-"${XDG_CONFIG_HOME:-$HOME/.config}/herdr-mobile-relay"}
-    fi
-    cache_root="${XDG_CACHE_HOME:-$HOME/.cache}/herdr-mobile-relay"
+    resolve_install_roots
+    refuse_downgrade
 
     work_dir=$(mktemp -d "${TMPDIR:-/tmp}/herdr-install.XXXXXX")
     trap 'on_install_exit' EXIT
@@ -401,7 +388,7 @@ main() {
         fetch "$archive_url" "$archive_path" ||
             fatal "release archive download failed"
     else
-        base_url=${HERDR_RELEASE_BASE_URL:-"https://github.com/${REPO}/releases/download/${tag}"}
+        base_url="https://github.com/${REPO}/releases/download/${tag}"
         fetch "$base_url/checksums.txt" "$checksums_path" ||
             fatal "required checksums.txt download failed"
         fetch "$base_url/$archive" "$archive_path" ||
@@ -430,8 +417,8 @@ main() {
 
     "$stage/$BINARY" verify-release --target "$target" "$stage" >/dev/null ||
         fatal "offline release verification failed"
-    manifest_version=$(sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)".*/\1/p' "$stage/release-manifest.json" | head -1)
-    revision=$(sed -n 's/^[[:space:]]*"revision":[[:space:]]*"\([^"]*\)".*/\1/p' "$stage/release-manifest.json" | head -1)
+    manifest_version=$(manifest_field "$stage/release-manifest.json" version)
+    revision=$(manifest_field "$stage/release-manifest.json" revision)
     [ "$manifest_version" = "$version" ] || fatal "release manifest version mismatch"
     [ "$revision" = "$tag_revision" ] ||
         fatal "release manifest revision does not match tag commit"
@@ -475,6 +462,7 @@ main() {
 
     info "Installed ${BINARY} ${version} to $final_dir"
     info "Active release: $release_root/current"
+    info "Set up and pair your phone: bash \"$release_root/current/relay/plugin-setup-menu.sh\""
     case ":$PATH:" in
         *":$shim_dir:"*) ;;
         *) printf 'Add %s to PATH.\n' "$shim_dir" >&2 ;;

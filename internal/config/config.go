@@ -8,9 +8,10 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strconv"
 	"strings"
+
+	"github.com/0cv/herdr-mobile-relay/internal/rex"
 )
 
 // Accepted HERDR_GATEWAY_SELECTION values.
@@ -24,26 +25,23 @@ const (
 )
 
 type Config struct {
-	Host           string
-	Port           int
-	PluginPort     int
-	Token          string
-	InstanceID     string
-	AllowedOrigins []string
-	WebRoot        string
-	HerdrBin       string
-	SocketPath     string
-	PollInterval   float64
-	RuntimeDir     string
-	LogFormat      string
-	LogLevel       slog.Level
-	ReleaseRoot    string
-	ServiceName    string
+	Backend           string
+	Host              string
+	Port              int
+	PluginPort        int
+	Token             string
+	InstanceID        string
+	AllowedOrigins    []string
+	WebRoot           string
+	HerdrBin          string
+	SocketPath        string
+	PollInterval      float64
+	IdleQuestionProbe bool
+	RuntimeDir        string
+	LogFormat         string
+	LogLevel          slog.Level
+	ReleaseRoot       string
 
-	// GatewayURL is the configured tie-break leader, kept equal to
-	// GatewayURLs[0] so readers that only know one gateway keep working. The
-	// transport may select another healthy entry at runtime.
-	GatewayURL  string
 	GatewayURLs []string
 	// GatewayRegistrationToken is the optional self-hosted registration secret.
 	GatewayRegistrationToken string
@@ -62,22 +60,19 @@ type Config struct {
 
 	CacheDir   string
 	ConfigHome string
-	DataHome   string
 }
 
 func Load() (*Config, error) {
 	cfg := &Config{
-		Host:         envOr("HERDR_RELAY_HOST", "127.0.0.1"),
-		Port:         envIntOr("HERDR_RELAY_PORT", 8375),
-		PluginPort:   envIntOr("HERDR_RELAY_PLUGIN_PORT", 8376),
-		Token:        os.Getenv("HERDR_RELAY_TOKEN"),
-		InstanceID:   os.Getenv("HERDR_RELAY_INSTANCE_ID"),
-		WebRoot:      os.Getenv("HERDR_WEB_ROOT"),
-		HerdrBin:     os.Getenv("HERDR_BIN"),
-		SocketPath:   os.Getenv("HERDR_SOCKET_PATH"),
-		PollInterval: envFloatOr("HERDR_RELAY_POLL_INTERVAL", 2.0),
-		LogFormat:    envOr("HERDR_RELAY_LOG_FORMAT", "text"),
-		ServiceName:  envOr("HERDR_RELAY_SERVICE_NAME", defaultServiceName()),
+		Backend:           envOr("HERDR_RELAY_BACKEND", "herdr"),
+		Host:              envOr("HERDR_RELAY_HOST", "127.0.0.1"),
+		Token:             os.Getenv("HERDR_RELAY_TOKEN"),
+		InstanceID:        os.Getenv("HERDR_RELAY_INSTANCE_ID"),
+		WebRoot:           os.Getenv("HERDR_WEB_ROOT"),
+		HerdrBin:          os.Getenv("HERDR_BIN"),
+		PollInterval:      envFloatOr("HERDR_RELAY_POLL_INTERVAL", 2.0),
+		IdleQuestionProbe: envBoolOr("HERDR_RELAY_IDLE_QUESTION_PROBE", true),
+		LogFormat:         envOr("HERDR_RELAY_LOG_FORMAT", "text"),
 
 		WebRTCUDPPort:       envIntOr("HERDR_WEBRTC_UDP_PORT", 0),
 		ForceRelayTransport: envBoolOr("HERDR_TRANSPORT_FORCE_RELAY", false),
@@ -104,28 +99,47 @@ func Load() (*Config, error) {
 	// means. A single value is one entry and behaves exactly as it always did.
 	cfg.GatewayURLs = parseGatewayURLs(os.Getenv("HERDR_GATEWAY_URL"))
 	cfg.GatewayRegistrationToken = os.Getenv("HERDR_GATEWAY_REGISTRATION_TOKEN")
-	if len(cfg.GatewayURLs) > 0 {
-		cfg.GatewayURL = cfg.GatewayURLs[0]
-	}
 	cfg.GatewaySelection = parseGatewaySelection(os.Getenv("HERDR_GATEWAY_SELECTION"))
 
 	cfg.ConfigHome = envOr("XDG_CONFIG_HOME", filepath.Join(homeDir(), ".config"))
 	cacheHome := envOr("XDG_CACHE_HOME", filepath.Join(homeDir(), ".cache"))
-	cfg.DataHome = envOr("XDG_DATA_HOME", filepath.Join(homeDir(), ".local", "share"))
+	dataHome := envOr("XDG_DATA_HOME", filepath.Join(homeDir(), ".local", "share"))
 	cfg.ReleaseRoot = os.Getenv("HERDR_RELEASE_ROOT")
 	if cfg.ReleaseRoot == "" {
-		cfg.ReleaseRoot = installedReleaseRoot()
+		cfg.ReleaseRoot = InstalledReleaseRoot()
 	}
 	if cfg.ReleaseRoot == "" {
-		cfg.ReleaseRoot = filepath.Join(cfg.DataHome, "herdr-mobile-relay")
+		cfg.ReleaseRoot = filepath.Join(dataHome, "herdr-mobile-relay")
 	}
 
-	if cfg.SocketPath == "" {
-		cfg.SocketPath = filepath.Join(cfg.ConfigHome, "herdr", "herdr.sock")
+	port, pluginPort := 8375, 8376
+	switch cfg.Backend {
+	case "hc":
+		cfg.SocketPath = coreSocketPath(filepath.Join("/run/user", strconv.Itoa(os.Getuid())))
+		port, pluginPort = 8377, 8378
+	case "rex":
+		cfg.SocketPath, err = rex.Socket()
+		if err != nil {
+			return nil, err
+		}
+		port, pluginPort = 8379, 8380
+	default:
+		cfg.SocketPath = envOr("HERDR_SOCKET_PATH", filepath.Join(cfg.ConfigHome, "herdr", "herdr.sock"))
 	}
+	cfg.Port = envIntOr("HERDR_RELAY_PORT", port)
+	cfg.PluginPort = envIntOr("HERDR_RELAY_PLUGIN_PORT", pluginPort)
 
-	cfg.RuntimeDir = resolveRuntimeDir(cfg.ConfigHome)
-	cfg.CacheDir = filepath.Join(cacheHome, "herdr-mobile-relay")
+	dir := "herdr-mobile-relay"
+	if !cfg.TUI() {
+		dir += "-" + cfg.Backend
+	}
+	cfg.CacheDir = filepath.Join(cacheHome, dir)
+	cfg.RuntimeDir = filepath.Join(cfg.ConfigHome, dir)
+	if env := os.Getenv("HERDR_RELAY_ENV"); env != "" {
+		cfg.RuntimeDir = filepath.Dir(env)
+	} else if cfg.TUI() {
+		cfg.RuntimeDir = envOr("HERDR_PLUGIN_CONFIG_DIR", cfg.RuntimeDir)
+	}
 
 	if cfg.WebRoot == "" {
 		cfg.WebRoot = defaultWebRoot()
@@ -142,11 +156,20 @@ func Load() (*Config, error) {
 	return cfg, nil
 }
 
+// TUI reports the Herdr TUI relay, which alone manages app deploys and
+// the Pi integration.
+func (c *Config) TUI() bool {
+	return c.Backend != "hc" && c.Backend != "rex"
+}
+
 func (c *Config) Addr() string {
 	return net.JoinHostPort(c.Host, strconv.Itoa(c.Port))
 }
 
 func (c *Config) validate() error {
+	if c.Backend != "herdr" && c.Backend != "hc" && c.Backend != "rex" {
+		return fmt.Errorf("invalid HERDR_RELAY_BACKEND %q: want herdr, hc or rex", c.Backend)
+	}
 	if c.Token == "" && c.Host != "127.0.0.1" && c.Host != "::1" && c.Host != "localhost" {
 		return fmt.Errorf("refusing to bind tokenless relay to non-loopback address %s", c.Host)
 	}
@@ -168,14 +191,21 @@ func (c *Config) validate() error {
 	return nil
 }
 
-func resolveRuntimeDir(configHome string) string {
-	if env := os.Getenv("HERDR_RELAY_ENV"); env != "" {
-		return filepath.Dir(env)
+func coreSocketPath(userRuntimeDir string) string {
+	for _, key := range []string{"HC_SOCKET_PATH", "HC_SOCKET"} {
+		if socket := os.Getenv(key); socket != "" {
+			return socket
+		}
 	}
-	if dir := os.Getenv("HERDR_PLUGIN_CONFIG_DIR"); dir != "" {
-		return dir
+	session := envOr("HC_SESSION", "default")
+	if dir := os.Getenv("XDG_RUNTIME_DIR"); dir != "" {
+		return filepath.Join(dir, "herdr-core", session+".sock")
 	}
-	return filepath.Join(configHome, "herdr-mobile-relay")
+	if info, err := os.Stat(userRuntimeDir); err == nil && info.IsDir() {
+		return filepath.Join(userRuntimeDir, "herdr-core", session+".sock")
+	}
+	stateHome := envOr("XDG_STATE_HOME", filepath.Join(homeDir(), ".local", "state"))
+	return filepath.Join(stateHome, "herdr-core", session, session+".sock")
 }
 
 func defaultWebRoot() string {
@@ -183,7 +213,7 @@ func defaultWebRoot() string {
 	if err != nil {
 		return "web"
 	}
-	if root := installedReleaseRoot(); root != "" {
+	if root := InstalledReleaseRoot(); root != "" {
 		if resolved, resolveErr := filepath.EvalSymlinks(exe); resolveErr == nil {
 			return filepath.Join(filepath.Dir(resolved), "web")
 		}
@@ -192,7 +222,7 @@ func defaultWebRoot() string {
 	return filepath.Join(filepath.Dir(filepath.Dir(exe)), "web")
 }
 
-func installedReleaseRoot() string {
+func InstalledReleaseRoot() string {
 	exe, err := os.Executable()
 	if err != nil {
 		return ""
@@ -212,13 +242,6 @@ func installedReleaseRoot() string {
 		return ""
 	}
 	return root
-}
-
-func defaultServiceName() string {
-	if runtime.GOOS == "darwin" {
-		return "com.herdr-mobile-relay.service"
-	}
-	return "herdr-mobile-relay.service"
 }
 
 func findHerdrBin() string {

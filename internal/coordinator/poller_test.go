@@ -1,12 +1,9 @@
 package coordinator
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
-	"net"
-	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -16,7 +13,7 @@ import (
 
 func TestPollerJoinsPaneScrollByTerminalIdentity(t *testing.T) {
 	state := testState()
-	socket := startPollerTestSocket(t, func(method string) (any, string) {
+	socket := startSocketFixture(t, func(method string) (any, string) {
 		switch method {
 		case "agent.list":
 			return json.RawMessage(`{"type":"agent_list","agents":[
@@ -75,7 +72,7 @@ func TestPollerScrollUnknownOnPaneListFailureOrIdentityMismatch(t *testing.T) {
 				PaneID: "pane-1", TerminalID: "term-1", Agent: "claude", Status: "idle",
 				ScrollMetricsKnown: true, ScrollMaxOffset: 0,
 			}}, 0)
-			socket := startPollerTestSocket(t, func(method string) (any, string) {
+			socket := startSocketFixture(t, func(method string) (any, string) {
 				switch method {
 				case "agent.list":
 					return map[string]any{"type": "agent_list", "agents": []any{map[string]any{
@@ -111,7 +108,7 @@ func TestEventTopologyPreservesCurrentSameTerminalScrollMetric(t *testing.T) {
 	state := testState()
 	cache := scrollMetricEventCache(t)
 	methods := make(chan string, 3)
-	socket := startPollerTestSocket(t, func(method string) (any, string) {
+	socket := startSocketFixture(t, func(method string) (any, string) {
 		methods <- method
 		return json.RawMessage(`{"type":"agent_list","agents":[{"pane_id":"pane-1","terminal_id":"term-1","agent":"claude","agent_status":"idle"}]}`), ""
 	})
@@ -130,11 +127,7 @@ func TestEventTopologyPreservesCurrentSameTerminalScrollMetric(t *testing.T) {
 	if !committed {
 		t.Fatal("metric poll did not commit")
 	}
-	if !poller.applyTopologyEvent(context.Background(), cache, herdr.Event{
-		Event: "tab.renamed", Data: json.RawMessage(`{"tab":{"tab_id":"tab-1","label":"Renamed"}}`),
-	}) {
-		t.Fatal("tab event failed")
-	}
+	poller.commitEventTopology(context.Background(), cache.Snapshot(), state.RevisionCounter())
 	agent, ok = state.Agent("pane-1")
 	if !ok || !agent.ScrollMetricsKnown || agent.ScrollMaxOffset != 27 || agent.UsesNoScrollbackHistory() {
 		t.Fatalf("agent after tab event = %+v, want known positive scroll", agent)
@@ -170,7 +163,7 @@ func TestEventTopologyMetricCarryForwardOccursAtCommit(t *testing.T) {
 			state.CommitInventory([]*AgentState{{
 				PaneID: "pane-1", TerminalID: "term-1", Agent: "claude", Status: "idle", ScrollMetricsKnown: true,
 			}}, 0)
-			socket := startPollerTestSocket(t, func(string) (any, string) {
+			socket := startSocketFixture(t, func(string) (any, string) {
 				return json.RawMessage(`{"type":"agent_list","agents":[{"pane_id":"pane-1","terminal_id":"term-1","agent":"claude","agent_status":"idle","scroll":{"max_offset_from_bottom":0}}]}`), ""
 			})
 			client := herdr.NewClient("unused", socket)
@@ -233,14 +226,14 @@ func TestTopologyStaleRepollsAreBounded(t *testing.T) {
 	poller := NewPoller(nil, state, time.Second, testLogger())
 
 	for retry := 0; retry < maxImmediateTopologyPolls; retry++ {
-		poller.handleTopologyStale(state.InventoryStatus())
+		poller.handleTopologyStale()
 		select {
 		case <-poller.wakeup:
 		default:
 			t.Fatalf("retry %d did not request an immediate repoll", retry+1)
 		}
 	}
-	poller.handleTopologyStale(state.InventoryStatus())
+	poller.handleTopologyStale()
 	select {
 	case <-poller.wakeup:
 		t.Fatal("topology churn requested an unbounded immediate repoll")
@@ -302,6 +295,33 @@ func TestPollerInventoryChangePublishesCurrentState(t *testing.T) {
 	}
 }
 
+func TestPollerReportsStoppedHerdrAndRecovers(t *testing.T) {
+	client := newFakeBackend()
+	client.panes = []herdr.Pane{{ID: "pane-1", Agent: "codex", Status: "idle"}}
+	client.setHook("GetInventory", func(context.Context, fakeCall) error {
+		return fmt.Errorf("herdr inventory: %w", herdr.ErrServerNotRunning)
+	})
+	state := testState()
+	poller := NewPoller(client, state, time.Second, testLogger())
+
+	poller.poll(context.Background())
+	status := state.InventoryStatus()
+	if status["state"] != "error" || status["error_code"] != "server_not_running" ||
+		status["message"] != "Herdr is not running on this computer. Start it with `herdr`." {
+		t.Fatalf("inventory status = %+v, want actionable server-not-running error", status)
+	}
+
+	client.setHook("GetInventory", nil)
+	poller.poll(context.Background())
+	snapshot := state.InventorySnapshot()
+	if status := snapshot.Status; status["state"] != "ready" || status["error_code"] != "" || status["message"] != "" {
+		t.Fatalf("inventory status = %+v, want ready without an error", status)
+	}
+	if len(snapshot.Agents) != 1 || snapshot.Agents[0].PaneID != "pane-1" {
+		t.Fatalf("inventory agents = %+v, want pane-1", snapshot.Agents)
+	}
+}
+
 func TestAgentsFromTopologyPreservesForegroundCwd(t *testing.T) {
 	state := testState()
 	poller := NewPoller(nil, state, time.Second, testLogger())
@@ -330,7 +350,7 @@ func TestAgentsFromTopologyPreservesForegroundCwd(t *testing.T) {
 func TestPollerEventCommitPublishesRecoveryAfterPausedEnrichment(t *testing.T) {
 	state := testState()
 	state.CommitInventory([]*AgentState{{PaneID: "pane-1", Status: "idle"}}, 0)
-	socket := startPollerTestSocket(t, func(string) (any, string) {
+	socket := startSocketFixture(t, func(string) (any, string) {
 		return map[string]any{"type": "agent_list", "agents": []herdr.Pane{{ID: "pane-1", Agent: "codex", Status: "idle"}}}, ""
 	})
 	client := herdr.NewClient("unused", socket)
@@ -464,75 +484,44 @@ func TestHydrateWorkspaceCwdsKeepsShellOnlyWorkspaceLaunchable(t *testing.T) {
 }
 
 func TestRunEventsRefreshesSnapshotAfterDroppedStream(t *testing.T) {
-	socketPath := filepath.Join(testSocketDir(t), "herdr.sock")
-	listener, err := net.Listen("unix", socketPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	serverDone := make(chan error, 1)
-	go func() {
-		defer listener.Close()
-		subscriptions := 0
-		snapshots := 0
-		for range 7 {
-			conn, acceptErr := listener.Accept()
-			if acceptErr != nil {
-				serverDone <- acceptErr
-				return
+	subscriptions := 0
+	snapshots := 0
+	var requests socketRequestLog
+	socketPath := startSocketFixture(t, func(method string) (any, string) {
+		switch method {
+		case "events.subscribe":
+			subscriptions++
+			return map[string]any{"type": "subscription_started"}, ""
+		case "agent.list":
+			return pollerSuccessResult(method), ""
+		case "session.snapshot":
+			snapshots++
+			workspaces := []any{
+				map[string]any{"workspace_id": "w1", "label": "Project"},
 			}
-			func() {
-				defer conn.Close()
-				var request struct {
-					ID     string `json:"id"`
-					Method string `json:"method"`
-				}
-				if decodeErr := json.NewDecoder(bufio.NewReader(conn)).Decode(&request); decodeErr != nil {
-					serverDone <- decodeErr
-					return
-				}
-				switch request.Method {
-				case "events.subscribe":
-					subscriptions++
-					_ = json.NewEncoder(conn).Encode(map[string]any{
-						"id": request.ID, "result": map[string]any{"type": "subscription_started"},
-					})
-					if subscriptions == 1 {
-						_ = json.NewEncoder(conn).Encode(map[string]any{
-							"event": "workspace.created",
-							"data": map[string]any{
-								"workspace": map[string]any{"workspace_id": "w2", "label": "Buffered"},
-							},
-						})
-					}
-				case "agent.list":
-					_ = json.NewEncoder(conn).Encode(map[string]any{
-						"id": request.ID, "result": pollerSuccessResult(request.Method),
-					})
-				case "session.snapshot":
-					snapshots++
-					workspaces := []any{
-						map[string]any{"workspace_id": "w1", "label": "Project"},
-					}
-					if snapshots == 2 {
-						workspaces = append(workspaces,
-							map[string]any{"workspace_id": "w3", "label": "Created Offline"},
-						)
-					}
-					_ = json.NewEncoder(conn).Encode(map[string]any{
-						"id": request.ID,
-						"result": map[string]any{
-							"type":     "session_snapshot",
-							"snapshot": map[string]any{"workspaces": workspaces},
-						},
-					})
-				default:
-					serverDone <- fmt.Errorf("unexpected event method %q", request.Method)
-				}
-			}()
+			if snapshots == 2 {
+				workspaces = append(workspaces,
+					map[string]any{"workspace_id": "w3", "label": "Created Offline"},
+				)
+			}
+			return map[string]any{
+				"type":     "session_snapshot",
+				"snapshot": map[string]any{"workspaces": workspaces},
+			}, ""
+		default:
+			return nil, "unexpected_method"
 		}
-		serverDone <- nil
-	}()
+	}, withRequestLog(&requests), withExtraLines(func(method string) []any {
+		if method != "events.subscribe" || subscriptions != 1 {
+			return nil
+		}
+		return []any{map[string]any{
+			"event": "workspace.created",
+			"data": map[string]any{
+				"workspace": map[string]any{"workspace_id": "w2", "label": "Buffered"},
+			},
+		}}
+	}))
 
 	state := testState()
 	client := herdr.NewClient("missing-herdr", socketPath)
@@ -552,7 +541,7 @@ func TestRunEventsRefreshesSnapshotAfterDroppedStream(t *testing.T) {
 	defer cancel()
 	runDone := make(chan struct{})
 	go func() {
-		poller.RunEvents(ctx, herdr.NewEventClient(socketPath))
+		poller.RunEvents(ctx)
 		close(runDone)
 	}()
 
@@ -576,7 +565,32 @@ func TestRunEventsRefreshesSnapshotAfterDroppedStream(t *testing.T) {
 	if reconnects != 2 {
 		t.Fatalf("reconnect waits = %d, want 2", reconnects)
 	}
-	if err := <-serverDone; err != nil {
-		t.Fatal(err)
+	if got := requests.recorded(); len(got) != 7 {
+		t.Fatalf("requests = %v, want 7", got)
+	}
+}
+
+func TestEventStatusesApplyOnlyWhenEnabled(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprint(enabled), func(t *testing.T) {
+			client := newFakeBackend()
+			client.panes = []herdr.Pane{{ID: "pane-1", TabID: "tab-1", WorkspaceID: "w1", Agent: "claude", Status: "working"}}
+			state := testState()
+			poller := NewPoller(client, state, time.Second, testLogger())
+			poller.SetEventStatuses(enabled)
+			ctx := context.Background()
+			poller.commitEventTopology(ctx, herdr.TopologySnapshot{}, state.RevisionCounter())
+
+			client.update(func(b *fakeBackend) { b.panes[0].Status = "blocked" })
+			poller.commitEventTopology(ctx, herdr.TopologySnapshot{}, state.RevisionCounter())
+			agent, _ := state.Agent("pane-1")
+			want := "working"
+			if enabled {
+				want = "blocked"
+			}
+			if agent.Status != want {
+				t.Fatalf("status after an event read = %q, want %q", agent.Status, want)
+			}
+		})
 	}
 }

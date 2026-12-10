@@ -1,15 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-LABEL="com.herdr-mobile-relay.service"
-LEGACY_LABEL="com.herdr-remote.service"
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
-LEGACY_PLIST="$HOME/Library/LaunchAgents/$LEGACY_LABEL.plist"
-LOG_DIR="$HOME/Library/Logs/herdr-mobile-relay"
 
 # shellcheck source=common.sh
 . "$SCRIPT_DIR/common.sh"
+LABEL="$RELAY_LAUNCHD_LABEL"
+PLIST="$(relay_service_file)"
+LOG_DIR="$RELAY_LOG_DIR"
 . "$SCRIPT_DIR/native-install-transaction.sh"
 
 require_user_service_context
@@ -19,7 +17,7 @@ ENV_FILE="$(relay_env_file "$SCRIPT_DIR")"
 unset HERDR_TAILSCALE_PORT
 load_relay_env "$ENV_FILE"
 unset GH_TOKEN GITHUB_TOKEN HERDR_GITHUB_TOKEN_FILE
-CLOUDFLARED_CONFIG="${CLOUDFLARED_CONFIG:-$HOME/.cloudflared/config-herdr-mobile-relay.yml}"
+CLOUDFLARED_CONFIG="${CLOUDFLARED_CONFIG:-$RELAY_CLOUDFLARED_CONFIG}"
 
 if [ -z "${HERDR_TAILSCALE_PORT:-}" ] && [ ! -r "$CLOUDFLARED_CONFIG" ]; then
     echo "Missing Cloudflare tunnel config: $CLOUDFLARED_CONFIG"
@@ -27,7 +25,7 @@ if [ -z "${HERDR_TAILSCALE_PORT:-}" ] && [ ! -r "$CLOUDFLARED_CONFIG" ]; then
     exit 1
 fi
 
-native_install_begin launchd "$PLIST" "$LEGACY_PLIST" "$ENV_FILE" "$LABEL" "$LEGACY_LABEL"
+native_install_begin launchd "$PLIST" "$ENV_FILE" "$LABEL"
 if [ -n "${HERDR_TAILSCALE_PORT:-}" ]; then
     ensure_relay_env "$ENV_FILE" ""
 else
@@ -91,9 +89,6 @@ native_stage="$(mktemp "$(dirname "$PLIST")/.herdr-service.XXXXXX")"
 cp "$STAGED_PLIST" "$native_stage"
 chmod 600 "$native_stage"
 mv -f "$native_stage" "$PLIST"
-if [ "$native_legacy_active" = true ]; then
-    launchctl bootout "gui/$UID" "$LEGACY_PLIST"
-fi
 reload_launchd_service_definition "$PLIST" "$LABEL"
 
 echo "Installed and started $LABEL"
@@ -104,7 +99,7 @@ echo "Logs:  $LOG_DIR/service.log and $LOG_DIR/service.err"
 # ensure_relay_env generates the token and instance identity into the file
 # only, so read both back before the readiness gate compares identities.
 PORT="$(env_file_value "$ENV_FILE" HERDR_RELAY_PORT)"
-PORT="${PORT:-${HERDR_RELAY_PORT:-8375}}"
+PORT="${PORT:-${HERDR_RELAY_PORT:-$RELAY_DEFAULT_PORT}}"
 INSTANCE="$(env_file_value "$ENV_FILE" HERDR_RELAY_INSTANCE_ID)"
 echo "Waiting for relay health on 127.0.0.1:$PORT..."
 if ! HEALTH="$(wait_for_relay_health "$PORT" 15 1 "$INSTANCE")"; then
@@ -116,5 +111,5 @@ if ! HEALTH="$(wait_for_relay_health "$PORT" 15 1 "$INSTANCE")"; then
     exit 1
 fi
 verify_public_readiness "$ENV_FILE" "$HEALTH"
-native_install_commit
+native_committed=true
 echo "Relay readiness: $HEALTH"

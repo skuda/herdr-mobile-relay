@@ -16,7 +16,6 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -39,26 +38,8 @@ type hybridEnv struct {
 	relayHTTP   string
 }
 
-func setupHybridEnv(t *testing.T) *hybridEnv {
+func setupHybridEnv(t *testing.T, options ...relayOptions) *hybridEnv {
 	t.Helper()
-	root := repoRoot(t)
-	tmpDir := t.TempDir()
-
-	binaries := map[string]string{
-		"fake-herdr":         "./cmd/fake-herdr",
-		"herdr-mobile-relay": "./cmd/herdr-mobile-relay",
-		"herdr-gateway":      "./cmd/herdr-gateway",
-	}
-	paths := make(map[string]string, len(binaries))
-	for name, pkg := range binaries {
-		out := filepath.Join(tmpDir, name)
-		build := exec.Command("go", "build", "-o", out, pkg)
-		build.Dir = root
-		if combined, err := build.CombinedOutput(); err != nil {
-			t.Fatalf("build %s: %v\n%s", name, err, combined)
-		}
-		paths[name] = out
-	}
 
 	gatewayPort := freePort(t)
 	env := &hybridEnv{
@@ -66,7 +47,7 @@ func setupHybridEnv(t *testing.T) *hybridEnv {
 		gatewayWS:   fmt.Sprintf("ws://127.0.0.1:%d", gatewayPort),
 	}
 
-	gateway := exec.Command(paths["herdr-gateway"])
+	gateway := exec.Command(builtBinaries.gateway)
 	gateway.Env = append(os.Environ(),
 		fmt.Sprintf("HERDR_GATEWAY_ADDR=127.0.0.1:%d", gatewayPort),
 		// The binary defaults address discovery to :3478. A test must never bind a
@@ -84,53 +65,15 @@ func setupHybridEnv(t *testing.T) *hybridEnv {
 	t.Cleanup(func() { stopProcess(gateway) })
 	waitForStatus(t, env.gatewayHTTP, "/healthz", http.StatusOK)
 
-	scenario := `{"panes":[{"pane_id":"pane-1","terminal_id":"terminal-1","agent":"claude","name":"test","agent_status":"working","tab_id":"tab-1","workspace_id":"ws-1","cwd":"/tmp","revision":1,"foreground_cwd":"/tmp"}],"tabs":[{"tab_id":"tab-1","workspace_id":"ws-1","label":"main","number":1,"cwd":"/tmp"}]}`
-	scenarioPath := filepath.Join(tmpDir, "scenario.json")
-	if err := os.WriteFile(scenarioPath, []byte(scenario), 0o644); err != nil {
-		t.Fatal(err)
+	opts := relayOptions{}
+	if len(options) > 0 {
+		opts = options[0]
 	}
-	webDir := filepath.Join(tmpDir, "web")
-	if err := os.MkdirAll(webDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(webDir, "index.html"), []byte("<html>test</html>"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	relayPort := freePort(t)
-	env.relayHTTP = fmt.Sprintf("http://127.0.0.1:%d", relayPort)
-	socketPath := filepath.Join(testSocketDir(t), "herdr.sock")
-	socketListener := startInventorySocket(t, socketPath, scenario)
-	relay := exec.Command(paths["herdr-mobile-relay"])
-	relay.Env = append(os.Environ(),
-		fmt.Sprintf("HERDR_RELAY_PORT=%d", relayPort),
-		fmt.Sprintf("HERDR_RELAY_PLUGIN_PORT=%d", freePort(t)),
-		"HERDR_RELAY_HOST=127.0.0.1",
-		"HERDR_RELAY_TOKEN="+relayKey,
-		"HERDR_RELAY_INSTANCE_ID=hybrid-blackbox",
-		"HERDR_GATEWAY_URL="+env.gatewayWS,
-		// Port mapping would reach for the LAN router from a test run.
-		"HERDR_REACHABILITY_PORT_MAPPING=false",
-		fmt.Sprintf("HERDR_BIN=%s", paths["fake-herdr"]),
-		fmt.Sprintf("HERDR_WEB_ROOT=%s", webDir),
-		"HERDR_RELAY_POLL_INTERVAL=0.5",
-		fmt.Sprintf("FAKE_HERDR_SCENARIO=%s", scenarioPath),
-		fmt.Sprintf("FAKE_HERDR_OPERATIONS=%s", filepath.Join(tmpDir, "operations.jsonl")),
-		fmt.Sprintf("XDG_CONFIG_HOME=%s", filepath.Join(tmpDir, "config")),
-		fmt.Sprintf("XDG_CACHE_HOME=%s", filepath.Join(tmpDir, "cache")),
-		fmt.Sprintf("HERDR_SOCKET_PATH=%s", socketPath),
-		stubLaunchctlPath(t),
-	)
-	relay.Stdout = os.Stdout
-	relay.Stderr = os.Stderr
-	if err := relay.Start(); err != nil {
-		t.Fatalf("start relay: %v", err)
-	}
-	t.Cleanup(func() {
-		stopProcess(relay)
-		_ = socketListener.Close()
-	})
-	waitForStatus(t, env.relayHTTP, "/readyz", http.StatusOK)
+	opts.instanceID = "hybrid-blackbox"
+	opts.token = relayKey
+	opts.env = append(opts.env, "HERDR_GATEWAY_URL="+env.gatewayWS, "HERDR_REACHABILITY_PORT_MAPPING=false")
+	relay := startRelay(t, opts)
+	env.relayHTTP = relay.httpBase
 	return env
 }
 
@@ -193,7 +136,18 @@ type phone struct {
 	chunks   [][]byte
 }
 
+type phoneAuth struct {
+	kind, id string
+	version  uint64
+	secret   []byte
+}
+
 func dialPhone(t *testing.T, env *hybridEnv) *phone {
+	t.Helper()
+	return dialPhoneAs(t, env, phoneAuth{"invitation", "bootstrap", 1, []byte(relayKey)})
+}
+
+func dialPhoneAs(t *testing.T, env *hybridEnv, auth phoneAuth) *phone {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -248,7 +202,7 @@ func dialPhone(t *testing.T, env *hybridEnv) *phone {
 	}
 
 	p := &phone{t: t, conn: conn, assembly: framing.NewReassembler(framing.GatewayChunkSize)}
-	p.handshake(ctx)
+	p.handshake(ctx, auth)
 	return p
 }
 
@@ -283,7 +237,7 @@ func (p *phone) readLogical(ctx context.Context) []byte {
 	}
 }
 
-func (p *phone) handshake(ctx context.Context) {
+func (p *phone) handshake(ctx context.Context, auth phoneAuth) {
 	p.t.Helper()
 	private, err := ecdh.P256().GenerateKey(rand.Reader)
 	if err != nil {
@@ -295,17 +249,17 @@ func (p *phone) handshake(ctx context.Context) {
 	}
 	clientPublic := private.PublicKey().Bytes()
 
-	binding := []byte("herdr-e2ee-v2 auth\x00invitation\x00bootstrap\x001\x00")
+	binding := fmt.Appendf(nil, "herdr-e2ee-v2 auth\x00%s\x00%s\x00%d\x00", auth.kind, auth.id, auth.version)
 	hello, err := json.Marshal(map[string]any{
 		"type":         "e2ee_client_hello",
 		"version":      2,
-		"auth_kind":    "invitation",
-		"auth_id":      "bootstrap",
-		"auth_version": 1,
+		"auth_kind":    auth.kind,
+		"auth_id":      auth.id,
+		"auth_version": auth.version,
 		"nonce":        base64.RawURLEncoding.EncodeToString(clientNonce),
 		"public_key":   base64.RawURLEncoding.EncodeToString(clientPublic),
 		"proof": base64.RawURLEncoding.EncodeToString(
-			authTag([]byte("herdr-e2ee-v2 client\x00"), binding, clientNonce, clientPublic)),
+			authTag(auth.secret, []byte("herdr-e2ee-v2 client\x00"), binding, clientNonce, clientPublic)),
 	})
 	if err != nil {
 		p.t.Fatal(err)
@@ -338,7 +292,7 @@ func (p *phone) handshake(ctx context.Context) {
 	}
 
 	transcript := append(append(append(append(append([]byte{}, binding...), clientNonce...), clientPublic...), serverNonce...), serverPublicBytes...)
-	if !hmac.Equal(serverProof, authTag([]byte("herdr-e2ee-v2 server\x00"), transcript)) {
+	if !hmac.Equal(serverProof, authTag(auth.secret, []byte("herdr-e2ee-v2 server\x00"), transcript)) {
 		p.t.Fatal("relay key verification failed over the gateway path")
 	}
 	serverPublic, err := ecdh.P256().NewPublicKey(serverPublicBytes)
@@ -349,7 +303,7 @@ func (p *phone) handshake(ctx context.Context) {
 	if err != nil {
 		p.t.Fatal(err)
 	}
-	keySalt := authTag([]byte("herdr-e2ee-v2 key\x00"), transcript)
+	keySalt := authTag(auth.secret, []byte("herdr-e2ee-v2 key\x00"), transcript)
 	clientKey, err := hkdf.Key(sha256.New, shared, keySalt, "herdr-e2ee-v2 c2s", 32)
 	if err != nil {
 		p.t.Fatal(err)
@@ -390,13 +344,20 @@ func (p *phone) readMessage(ctx context.Context) map[string]any {
 // awaitMessage reads until a message of the wanted type arrives.
 func (p *phone) awaitMessage(ctx context.Context, wanted string) map[string]any {
 	p.t.Helper()
+	return p.awaitMatchingMessage(ctx, fmt.Sprintf("a %q message", wanted), func(message map[string]any) bool {
+		return message["type"] == wanted
+	})
+}
+
+func (p *phone) awaitMatchingMessage(ctx context.Context, wanted string, matches func(map[string]any) bool) map[string]any {
+	p.t.Helper()
 	for range 60 {
 		message := p.readMessage(ctx)
-		if message["type"] == wanted {
+		if matches(message) {
 			return message
 		}
 	}
-	p.t.Fatalf("relay never sent a %q message", wanted)
+	p.t.Fatalf("relay never sent %s", wanted)
 	return nil
 }
 
@@ -429,8 +390,8 @@ func (p *phone) open(frame []byte) []byte {
 	return plaintext
 }
 
-func authTag(parts ...[]byte) []byte {
-	mac := hmac.New(sha256.New, []byte(relayKey))
+func authTag(secret []byte, parts ...[]byte) []byte {
+	mac := hmac.New(sha256.New, secret)
 	for _, part := range parts {
 		_, _ = mac.Write(part)
 	}
@@ -532,7 +493,7 @@ func TestGatewayPathControlsRelay(t *testing.T) {
 		}
 
 		p.sendMessage(ctx, map[string]any{
-			"type":              "send_text",
+			"type":              "submit_prompt",
 			"protocol":          3,
 			"request_id":        "gw-1",
 			"pane_id":           "pane-1",
@@ -704,13 +665,7 @@ func TestRelayWithoutGatewayIsUnchanged(t *testing.T) {
 		t.Fatalf("a relay with no gateway reported %v", gateway)
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	conn, _, err := websocket.Dial(ctx, env.wsURL, nil)
-	if err != nil {
-		t.Fatalf("dial: %v", err)
-	}
-	defer conn.Close(websocket.StatusNormalClosure, "")
+	ctx, conn := dial(t, env, 15*time.Second)
 
 	for range 20 {
 		_, data, err := conn.Read(ctx)

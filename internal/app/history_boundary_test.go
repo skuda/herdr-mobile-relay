@@ -86,7 +86,7 @@ func TestHistoryBoundaryFollowersCountOnce(t *testing.T) {
 	options.SourceRevision = revision
 	done := make(chan coordinator.PaneReadCapture, 4)
 	read := func() {
-		_, capture := s.dispatcher.HandleReadPaneWithOptions(context.Background(), map[string]any{"pane_id": "pane-1", "lines": 1000, "format": "ansi"}, options)
+		_, capture := s.dispatcher.HandleReadPaneWithOptions(context.Background(), coordinator.PaneReadRequest{PaneID: "pane-1", Lines: 1000, Format: "ansi"}, options)
 		done <- capture
 	}
 	go read()

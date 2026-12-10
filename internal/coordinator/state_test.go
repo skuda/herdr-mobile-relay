@@ -62,7 +62,7 @@ func TestNoScrollbackHistoryEligibility(t *testing.T) {
 		} {
 			t.Run(agentName+"/"+metric.name, func(t *testing.T) {
 				agent := AgentState{Agent: agentName, ScrollMetricsKnown: metric.known, ScrollMaxOffset: metric.offset}
-				claudeLike := agentName == "claude" || agentName == "Claude Code" || agentName == "custom-CLAUDE" || agentName == "qoder" || agentName == "Qoder CLI"
+				claudeLike := agentName == "claude" || agentName == "Claude Code" || agentName == "qoder" || agentName == "Qoder CLI"
 				want := claudeLike && metric.known && metric.offset == 0
 				if got := agent.UsesNoScrollbackHistory(); got != want {
 					t.Fatalf("eligibility = %v, want %v for %+v", got, want, agent)
@@ -106,7 +106,7 @@ func TestNoScrollbackHistoryEligibility(t *testing.T) {
 			t.Fatalf("presence update agent = %+v, want metadata timestamp without activity", agent)
 		}
 		state.mu.Lock()
-		state.agents["pane-1"].UpdatedAt = 1
+		state.panes["pane-1"].agent.UpdatedAt = 1
 		state.mu.Unlock()
 		state.CommitInventory([]*AgentState{initial}, state.RevisionCounter())
 		agent, _ = state.Agent("pane-1")
@@ -247,8 +247,9 @@ func TestInventoryFailureClearsReadinessAndPreservesStaleSnapshot(t *testing.T) 
 		t.Fatal("inventory remained ready after a failed poll")
 	}
 	status := state.InventoryStatus()
-	if status["state"] != "error" || status["stale"] != true {
-		t.Fatalf("inventory status = %+v", status)
+	if status["state"] != "error" || status["stale"] != true ||
+		status["error_code"] != "command_failed" || status["message"] != "Unable to read the current Herdr agent inventory." {
+		t.Fatalf("inventory status = %+v, want generic error with stale inventory", status)
 	}
 	if state.AgentCount() != 1 {
 		t.Fatal("failed poll discarded the last known snapshot")
@@ -265,6 +266,20 @@ func TestInventoryFailureReportsServerNotRunning(t *testing.T) {
 	if status["error_code"] != "server_not_running" ||
 		status["message"] != "Herdr is not running on this computer. Start it with `herdr`." {
 		t.Fatalf("inventory status = %+v, want actionable server-not-running message", status)
+	}
+}
+
+func TestInventoryFailureNamesTheConfiguredProduct(t *testing.T) {
+	state := testState()
+	state.SetProduct("Rex", "Open Rex or run `rex server start`.")
+	state.MarkInventoryFailure(herdr.ErrServerNotRunning)
+	if status := state.InventoryStatus(); status["error_code"] != "server_not_running" ||
+		status["message"] != "Rex is not running on this computer. Open Rex or run `rex server start`." {
+		t.Fatalf("inventory status = %+v, want the Rex start hint", status)
+	}
+	state.MarkInventoryFailure(errors.New("offline"))
+	if status := state.InventoryStatus(); status["message"] != "Unable to read the current Rex agent inventory." {
+		t.Fatalf("inventory status = %+v, want a generic Rex error", status)
 	}
 }
 
@@ -366,6 +381,194 @@ func TestInventoryMetadataDoesNotAdvanceLastActiveAt(t *testing.T) {
 	}
 }
 
+func TestStatusClockTracksObservedSpells(t *testing.T) {
+	s := testState()
+	pane := &AgentState{PaneID: "p1", TerminalID: "terminal", Status: "idle"}
+	poll := func(status string) {
+		pane.Status = status
+		s.CommitInventory([]*AgentState{pane}, s.RevisionCounter())
+	}
+	check := func(status string, since int64) {
+		t.Helper()
+		a := s.Snapshot()[0]
+		if a.Status != status || a.StatusSinceAt != since {
+			t.Fatalf("displayed %q since %d, want %q since %d", a.Status, a.StatusSinceAt, status, since)
+		}
+	}
+
+	poll("working")
+	check("working", 0)
+	poll("idle")
+	complete := s.lastAttemptAt.UnixMilli()
+	check("done", complete)
+	s.AcknowledgePane("p1")
+	check("idle", 0)
+
+	poll("working")
+	started := s.lastAttemptAt.UnixMilli()
+	check("working", started)
+	pane.Name = "renamed"
+	pane.ActivitySeq++
+	poll("working")
+	check("working", started)
+	s.CommitEvent("p1", "working", started+1)
+	check("working", started)
+
+	s.CommitEvent("p1", "blocked", started+2)
+	check("blocked", started+2)
+	pane.Prompt = "Approve?"
+	poll("blocked")
+	check("blocked", started+2)
+	s.CommitEvent("p1", "succeeded", started+3)
+	check("succeeded", started+3)
+	poll("idle")
+	check("done", started+3)
+	poll("completed")
+	check("completed", started+3)
+
+	s.AcknowledgePane("p1")
+	check("idle", 0)
+	poll("completed")
+	check("idle", 0)
+	s.CommitEvent("p1", "working", started+4)
+	check("working", started+4)
+	s.CommitEvent("p1", "idle", started+5)
+	check("done", started+5)
+	s.CommitEvent("p1", "working", started+6)
+	check("working", started+6)
+}
+
+func TestStatusClockStartsWhenChatBecomesAWait(t *testing.T) {
+	for _, source := range []string{"poll", "classification"} {
+		t.Run(source, func(t *testing.T) {
+			s := testState()
+			pane := &AgentState{PaneID: "p1", TerminalID: "terminal", Status: "working"}
+			poll := func() { s.CommitInventory([]*AgentState{pane}, s.RevisionCounter()) }
+			poll()
+			pane.Status = "blocked"
+			pane.AttentionKind = question.AttentionChat
+			poll()
+			if since := s.Snapshot()[0].StatusSinceAt; since != 0 {
+				t.Fatalf("idle chat has a clock: %d", since)
+			}
+
+			setKind := func(kind question.AttentionKind) {
+				t.Helper()
+				if source == "poll" {
+					pane.AttentionKind = kind
+					poll()
+					return
+				}
+				agent, _ := s.Agent(pane.PaneID)
+				if _, _, ok := s.CommitAttentionClassification(
+					pane.PaneID, agent.BlockedEventID, agent.Generation, s.ContentRevision(pane.PaneID),
+					question.Classification{Kind: kind}, "",
+				); !ok {
+					t.Fatal("classification rejected")
+				}
+			}
+
+			before := time.Now().UnixMilli()
+			setKind(question.AttentionApproval)
+			started := s.Snapshot()[0].StatusSinceAt
+			if started < before || started > time.Now().UnixMilli() {
+				t.Fatalf("waiting clock = %d, want time of approval classification", started)
+			}
+			setKind(question.AttentionQuestion)
+			if since := s.Snapshot()[0].StatusSinceAt; since != started {
+				t.Fatalf("same displayed state restarted the clock: %d, want %d", since, started)
+			}
+			setKind(question.AttentionChat)
+			if since := s.Snapshot()[0].StatusSinceAt; since != 0 {
+				t.Fatalf("idle chat retained the waiting clock: %d", since)
+			}
+		})
+	}
+}
+
+func TestStatusClockKeepsOneStartAcrossWorkingAliases(t *testing.T) {
+	s := testState()
+	s.CommitInventory([]*AgentState{{PaneID: "p1", Status: "idle"}}, 0)
+	for i, status := range []string{"working", "busy", "working"} {
+		s.CommitEvent("p1", status, 100+int64(i))
+		a := s.Snapshot()[0]
+		if a.Status != status || a.StatusSinceAt != 100 {
+			t.Fatalf("displayed %q since %d, want %q since 100", a.Status, a.StatusSinceAt, status)
+		}
+	}
+}
+
+func TestStatusClockDoesNotCrossTargets(t *testing.T) {
+	for _, change := range []string{"terminal", "session", "generation"} {
+		t.Run(change, func(t *testing.T) {
+			s := testState()
+			pane := &AgentState{PaneID: "p1", TerminalID: "terminal", SessionID: "session", Status: "idle"}
+			s.CommitInventory([]*AgentState{pane}, 0)
+			s.CommitEvent("p1", "working", 100)
+			if change == "session" {
+				s.CommitEvent("p1", "idle", 150)
+			}
+			pane.Status = "working"
+			switch change {
+			case "terminal":
+				pane.TerminalID = "new-terminal"
+			case "session":
+				pane.SessionID = "new-session"
+			case "generation":
+				s.BumpGeneration("p1")
+			}
+			s.CommitInventory([]*AgentState{pane}, s.RevisionCounter())
+			a := s.Snapshot()[0]
+			if a.Status != "working" || a.StatusSinceAt != 0 {
+				t.Fatalf("replacement = %q since %d, want working without a clock", a.Status, a.StatusSinceAt)
+			}
+		})
+	}
+}
+
+func TestStatusClockUsesReplacementTopologySample(t *testing.T) {
+	s := testState()
+	pane := &AgentState{PaneID: "p1", TerminalID: "terminal", SessionID: "session-a", Agent: "codex", Status: "idle"}
+	s.CommitInventory([]*AgentState{pane}, 0)
+	pane.SessionID = "session-b"
+	s.CommitTopology([]*AgentState{pane}, nil, s.RevisionCounter())
+	if a := s.Snapshot()[0]; a.SessionID != "session-b" || a.Status != "idle" || a.StatusSinceAt != 0 {
+		t.Fatalf("topology replacement = %q %q since %d, want session-b idle without a clock", a.SessionID, a.Status, a.StatusSinceAt)
+	}
+
+	s.CommitEvent("p1", "working", 100)
+	if a := s.Snapshot()[0]; a.Status != "working" || a.StatusSinceAt != 100 {
+		t.Fatalf("displayed %q since %d, want working since 100", a.Status, a.StatusSinceAt)
+	}
+}
+
+func TestStatusClockUsesDisplayedResultAsReplacementBaseline(t *testing.T) {
+	s := testState()
+	pane := &AgentState{PaneID: "p1", TerminalID: "terminal", SessionID: "session-a", Agent: "codex", Status: "working"}
+	s.CommitInventory([]*AgentState{pane}, 0)
+	s.CommitEvent("p1", "idle", 100)
+	if a := s.Snapshot()[0]; a.Status != "done" || a.StatusSinceAt != 100 {
+		t.Fatalf("original completion = %q since %d, want done since 100", a.Status, a.StatusSinceAt)
+	}
+
+	pane.SessionID = "session-b"
+	pane.Status = "idle"
+	s.CommitTopology([]*AgentState{pane}, nil, s.RevisionCounter())
+	if a := s.Snapshot()[0]; a.SessionID != "session-b" || a.Status != "done" || a.StatusSinceAt != 0 {
+		t.Fatalf("replacement topology = %q %q since %d, want session-b done without a clock", a.SessionID, a.Status, a.StatusSinceAt)
+	}
+	s.CommitInventory([]*AgentState{pane}, s.RevisionCounter())
+	if a := s.Snapshot()[0]; a.Status != "done" || a.StatusSinceAt != 0 {
+		t.Fatalf("unchanged replacement poll = %q since %d, want done without a clock", a.Status, a.StatusSinceAt)
+	}
+
+	pane.Status = "working"
+	s.CommitInventory([]*AgentState{pane}, s.RevisionCounter())
+	if a := s.Snapshot()[0]; a.Status != "working" || a.StatusSinceAt != s.lastAttemptAt.UnixMilli() {
+		t.Fatalf("replacement started working = %q since %d, want working since %d", a.Status, a.StatusSinceAt, s.lastAttemptAt.UnixMilli())
+	}
+}
+
 func TestDisplayedStatusUnseenDone(t *testing.T) {
 	s := testState()
 
@@ -397,7 +600,7 @@ func TestAcknowledgeExplicitDonePersistsAcrossSnapshots(t *testing.T) {
 	s.CommitInventory([]*AgentState{{PaneID: "p1", Agent: "codex", Status: "working"}}, s.RevisionCounter())
 	s.CommitInventory([]*AgentState{{PaneID: "p1", Agent: "codex", Status: "done"}}, s.RevisionCounter())
 
-	if !s.AcknowledgePane("p1") {
+	if _, ok := s.AcknowledgePane("p1"); !ok {
 		t.Fatal("explicit done pane was not acknowledged")
 	}
 	if got := s.DisplayedStatus("p1"); got != "idle" {
@@ -518,13 +721,14 @@ func TestSamePaneIDReplacementBumpsGeneration(t *testing.T) {
 
 func TestFinishedNotificationOneShot(t *testing.T) {
 	s := testState()
+	s.CommitInventory([]*AgentState{{PaneID: "p1", Status: "working"}}, s.RevisionCounter())
+	s.CommitEvent("p1", "idle", 1000)
+	revision := s.Revision("p1")
 
-	s.CommitInventory([]*AgentState{{PaneID: "p1", Status: "idle"}}, s.RevisionCounter())
-
-	if !s.RegisterFinishedNotification("p1") {
+	if !s.RegisterFinishedNotificationForTransition("p1", revision) {
 		t.Error("first registration should return true")
 	}
-	if s.RegisterFinishedNotification("p1") {
+	if s.RegisterFinishedNotificationForTransition("p1", revision) {
 		t.Error("second registration should return false")
 	}
 }
@@ -535,7 +739,7 @@ func TestFinishedNotificationRejectsSupersededTransition(t *testing.T) {
 	s.CommitEvent("p1", "idle", 1000)
 	revision := s.Revision("p1")
 	s.CommitEvent("p1", "working", 2000)
-	if s.RegisterFinishedNotificationForTransition("p1", "idle", revision) {
+	if s.RegisterFinishedNotificationForTransition("p1", revision) {
 		t.Fatal("superseded completion registered a notification")
 	}
 }
@@ -555,8 +759,42 @@ func TestInitialDoneAndDoneSynonymsDoNotPublishCompletion(t *testing.T) {
 		t.Fatalf("false completion transition published for %q", status)
 	case <-time.After(50 * time.Millisecond):
 	}
-	if s.RegisterFinishedNotificationForTransition("p1", "completed", s.Revision("p1")) {
+	if s.RegisterFinishedNotificationForTransition("p1", s.Revision("p1")) {
 		t.Fatal("non-attention completion transition registered a notification")
+	}
+}
+
+func TestWorkingTransitionCurrentSurvivesReportsButNotGenerationChanges(t *testing.T) {
+	for _, change := range []string{"explicit bump", "session change", "pane replacement"} {
+		t.Run(change, func(t *testing.T) {
+			s := testState()
+			pane := &AgentState{PaneID: "p1", TerminalID: "terminal-1", Status: "blocked"}
+			poll := func() { s.CommitInventory([]*AgentState{pane}, s.RevisionCounter()) }
+			poll()
+			if !s.CommitEvent(pane.PaneID, "working", 1) {
+				t.Fatal("missing working transition")
+			}
+			workingRevision := s.Revision(pane.PaneID)
+			s.CommitEvent(pane.PaneID, "working", 2)
+			pane.Status = "working"
+			poll()
+			if !s.WorkingTransitionCurrent(pane.PaneID, workingRevision) {
+				t.Fatal("repeat working reports invalidated the transition")
+			}
+			switch change {
+			case "explicit bump":
+				s.BumpGeneration(pane.PaneID)
+			case "session change":
+				pane.SessionID = "session-1"
+				poll()
+			case "pane replacement":
+				pane.TerminalID = "terminal-2"
+				poll()
+			}
+			if s.WorkingTransitionCurrent(pane.PaneID, workingRevision) {
+				t.Fatal("old working transition survived a new pane generation")
+			}
+		})
 	}
 }
 
@@ -565,10 +803,10 @@ func TestFinishedRegistrationRequiresAttentionTransition(t *testing.T) {
 	s.CommitInventory([]*AgentState{{PaneID: "p1", Status: "working"}}, s.RevisionCounter())
 	s.CommitEvent("p1", "finished", 1000)
 	revision := s.Revision("p1")
-	if !s.RegisterFinishedNotificationForTransition("p1", "finished", revision) {
+	if !s.RegisterFinishedNotificationForTransition("p1", revision) {
 		t.Fatal("working-to-finished transition did not register")
 	}
-	if s.RegisterFinishedNotificationForTransition("p1", "finished", revision) {
+	if s.RegisterFinishedNotificationForTransition("p1", revision) {
 		t.Fatal("completion transition registered twice")
 	}
 }
@@ -582,7 +820,7 @@ func TestCompletionRegistrationSurvivesDoneSynonymRedraw(t *testing.T) {
 	if !s.CompletionCurrent("p1", completionRevision) {
 		t.Fatal("done-synonym redraw invalidated the real completion cycle")
 	}
-	if !s.RegisterFinishedNotificationForTransition("p1", "done", completionRevision) {
+	if !s.RegisterFinishedNotificationForTransition("p1", completionRevision) {
 		t.Fatal("real completion could not register after a done-synonym redraw")
 	}
 }
@@ -649,14 +887,14 @@ func TestBlockedClassificationStartsUnknownAndCommitsUnderEventGuards(t *testing
 		len(blocked.Options) != 0 || blocked.Interaction != nil {
 		t.Fatalf("initial blocked state = %+v, want unknown without controls", blocked)
 	}
-	generation := uint64(s.Generation("p1"))
+	generation := s.Generation("p1")
 	classification := question.Classification{
 		Kind:    question.AttentionApproval,
 		Command: "make check",
 		Options: []string{"Approve", "Reject"},
 	}
-	current, ok := s.CommitAttentionClassification(
-		"p1", blocked.BlockedEventID, generation, s.ContentRevision("p1"), classification,
+	current, _, ok := s.CommitAttentionClassification(
+		"p1", blocked.BlockedEventID, generation, s.ContentRevision("p1"), classification, "",
 	)
 	if !ok || current.AttentionKind != question.AttentionApproval ||
 		len(current.Options) != 2 || current.StateRevision == blocked.StateRevision {
@@ -664,8 +902,8 @@ func TestBlockedClassificationStartsUnknownAndCommitsUnderEventGuards(t *testing
 	}
 
 	s.CommitEvent("p1", "working", 2000)
-	if _, ok := s.CommitAttentionClassification(
-		"p1", blocked.BlockedEventID, generation, s.ContentRevision("p1"), classification,
+	if _, _, ok := s.CommitAttentionClassification(
+		"p1", blocked.BlockedEventID, generation, s.ContentRevision("p1"), classification, "",
 	); ok {
 		t.Fatal("stale blocked classification committed after the status changed")
 	}
@@ -682,16 +920,16 @@ func TestInflightPollPreservesNewerBlockedClassification(t *testing.T) {
 	token := s.BeginPoll()
 	s.CommitEvent("p1", "blocked", 1000)
 	blocked, _ := s.Agent("p1")
-	if _, ok := s.CommitAttentionClassification(
+	if _, _, ok := s.CommitAttentionClassification(
 		"p1",
 		blocked.BlockedEventID,
-		uint64(s.Generation("p1")),
+		s.Generation("p1"),
 		s.ContentRevision("p1"),
 		question.Classification{
 			Kind:    question.AttentionApproval,
 			Command: "make check",
 			Options: []string{"Approve", "Reject"},
-		},
+		}, "",
 	); !ok {
 		t.Fatal("classification setup failed")
 	}
@@ -714,15 +952,15 @@ func TestTopologyCommitPreservesCurrentStatusAndAttention(t *testing.T) {
 	s.CommitInventory([]*AgentState{{PaneID: "p1", Agent: "codex", Status: "working"}}, 0)
 	s.CommitEvent("p1", "blocked", 1000)
 	blocked, _ := s.Agent("p1")
-	if _, ok := s.CommitAttentionClassification(
+	if _, _, ok := s.CommitAttentionClassification(
 		"p1",
 		blocked.BlockedEventID,
-		uint64(s.Generation("p1")),
+		s.Generation("p1"),
 		s.ContentRevision("p1"),
 		question.Classification{
 			Kind:    question.AttentionApproval,
 			Options: []string{"Approve", "Reject"},
-		},
+		}, "",
 	); !ok {
 		t.Fatal("classification setup failed")
 	}
@@ -779,7 +1017,7 @@ func TestAttentionRevisionIgnoresUnrelatedPollChanges(t *testing.T) {
 		ActivitySeq:   1,
 	}}, 0)
 	blocked, _ := s.Agent("p1")
-	generation := uint64(s.Generation("p1"))
+	generation := s.Generation("p1")
 	attentionRevision := s.AttentionRevision("p1")
 
 	s.CommitInventory([]*AgentState{{
@@ -846,7 +1084,7 @@ func TestBlockedClassificationChangeTriggersAndChatSuppressesIdleCompletion(t *t
 	if !s.CompletionCurrent("p1", chat.StateRevision) {
 		t.Fatal("chat classification did not establish a completion transition")
 	}
-	if !s.RegisterFinishedNotificationForTransition("p1", "blocked", chat.StateRevision) {
+	if !s.RegisterFinishedNotificationForTransition("p1", chat.StateRevision) {
 		t.Fatal("chat completion could not register its notification")
 	}
 
@@ -875,5 +1113,20 @@ func TestCustomAnswerMemoryNormalizesAndPrunes(t *testing.T) {
 	s.CommitInventory([]*AgentState{{PaneID: "pane-2", Status: "working"}}, s.RevisionCounter())
 	if remaining := s.CustomAnswers("pane-1"); remaining != nil {
 		t.Fatalf("answers survived pane removal: %#v", remaining)
+	}
+}
+
+func TestFirstSessionDiscoveryBumpsGenerationOnceWithIdleProbe(t *testing.T) {
+	state := testState()
+	state.EnableIdleQuestionProbe()
+	pane := func(session string) []*AgentState {
+		return []*AgentState{{PaneID: "pane-1", TerminalID: "term-1", Agent: "claude", Status: "idle", SessionID: session}}
+	}
+	state.CommitInventory(pane(""), state.RevisionCounter())
+	state.CommitInventory(pane(""), state.RevisionCounter())
+	before := state.Generation("pane-1")
+	state.CommitInventory(pane("session-1"), state.RevisionCounter())
+	if got := state.Generation("pane-1"); got != before+1 {
+		t.Fatalf("generation after first session discovery = %d, want %d", got, before+1)
 	}
 }

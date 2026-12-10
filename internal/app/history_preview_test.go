@@ -19,7 +19,7 @@ import (
 func TestPaneReadDefersNoEchoUntilFinalFitting(t *testing.T) {
 	s, _, _ := captureServer(t, false)
 	installPaneReadFixture(t, s, func(context.Context) (string, error) { return "[sudo] password for cv:", nil })
-	response := s.readPaneResponse(context.Background(), map[string]any{"pane_id": "pane-1", "format": "ansi"})
+	response := s.readPaneResponse(context.Background(), coordinator.PaneReadRequest{PaneID: "pane-1", Format: "ansi"})
 	if _, exists := response["no_echo"]; exists {
 		t.Fatal("intermediate pane response computed no-echo before final fitting")
 	}
@@ -50,7 +50,7 @@ func TestRejectedWatchRetryStopsAfterStableRead(t *testing.T) {
 	}
 	request := captureRequest(s, false)
 	request.Resized = true
-	result, err := s.executeHistoryRead(context.Background(), request, func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+	result, err := s.executeHistoryRead(context.Background(), request, func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 		return herdr.PaneRead{Content: []byte(capturePage("raw A", "raw B"))}, nil
 	})
 	if err != nil || result.Response["history_retry"] == true || result.Composed {
@@ -61,7 +61,7 @@ func TestRejectedWatchRetryStopsAfterStableRead(t *testing.T) {
 func TestRejectedHistoryPreviewCannotAttachReplacementArchive(t *testing.T) {
 	s, _, _ := captureServer(t, true)
 	executeCapture(t, s, capturePage("old archive A", "old archive B"), true)
-	result, err := s.executeHistoryRead(context.Background(), captureRequest(s, true), func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+	result, err := s.executeHistoryRead(context.Background(), captureRequest(s, true), func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 		agent, _ := s.state.Agent("pane-1")
 		agent.TerminalID = "new terminal"
 		s.state.CommitInventory([]*coordinator.AgentState{agent}, s.state.RevisionCounter())
@@ -82,7 +82,7 @@ func TestRejectedHistoryReadComposesWithoutAdmission(t *testing.T) {
 		stored := s.historyM.Content("pane-1", 0)
 		pendingDeparture(s, 10)
 		sequence := s.historyPending["pane-1"].sequence
-		result, err := s.executeHistoryRead(context.Background(), captureRequest(s, physical), func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+		result, err := s.executeHistoryRead(context.Background(), captureRequest(s, physical), func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 			agent, _ := s.state.Agent("pane-1")
 			agent.ScrollMaxOffset = 10
 			s.state.CommitInventory([]*coordinator.AgentState{agent}, s.state.RevisionCounter())
@@ -149,7 +149,7 @@ func TestBeginHistoryReadReplacementDuringPublicationCannotPreview(t *testing.T)
 	executeCapture(t, s, capturePage("archive A", "archive B", "current C", "current D"), true)
 	executeCapture(t, s, capturePage("current C", "current D"), true)
 	stored := s.historyM.Content("pane-1", 0)
-	s.paneSizeM.ForgetHistoryPane("pane-1", "terminal-1")
+	s.paneSizeM.(*panesize.Manager).ForgetHistoryPane("pane-1", "terminal-1")
 	calls := 0
 	replaced := false
 	g.afterTTYPath = func() {
@@ -190,13 +190,13 @@ func TestPendingHistoryPinReplacementDuringContentCannotPreview(t *testing.T) {
 	executeCapture(t, s, capturePage("archive A", "archive B", "current C", "current D"), true)
 	executeCapture(t, s, capturePage("current C", "current D"), true)
 	stored := s.historyM.Content("pane-1", 0)
-	borrow, err := s.paneSizeM.BeginHistoryRead(context.Background(), "pane-1", "terminal-1")
+	borrow, err := s.paneSizeM.(*panesize.Manager).BeginHistoryRead(context.Background(), "pane-1", "terminal-1")
 	if err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = borrow.Close() })
-	s.paneSizeM.ForgetHistoryPane("pane-1", "terminal-1")
-	pending, err := s.paneSizeM.BeginHistoryRead(context.Background(), "pane-1", "terminal-1")
+	s.paneSizeM.(*panesize.Manager).ForgetHistoryPane("pane-1", "terminal-1")
+	pending, err := s.paneSizeM.(*panesize.Manager).BeginHistoryRead(context.Background(), "pane-1", "terminal-1")
 	if pending != nil {
 		_ = pending.Close()
 	}
@@ -204,7 +204,7 @@ func TestPendingHistoryPinReplacementDuringContentCannotPreview(t *testing.T) {
 		t.Fatalf("fixture did not leave a pending history pin: %v", err)
 	}
 	raw := capturePage("replacement page")
-	result, err := s.executeHistoryRead(context.Background(), captureRequest(s, true), func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+	result, err := s.executeHistoryRead(context.Background(), captureRequest(s, true), func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 		g.terminalID.Store("terminal-B")
 		if _, _, err := s.paneSizeM.Acquire(context.Background(), "owner", "pane-1", 60, 20); !errors.Is(err, panesize.ErrTerminalGone) {
 			t.Fatalf("old lease did not reject the replacement: %v", err)
@@ -242,15 +242,15 @@ func TestBeginHistoryReadPendingPinKeepsPreview(t *testing.T) {
 			executeCapture(t, s, capturePage("archive A", "archive B", "current C", "current D"), true)
 			executeCapture(t, s, capturePage("current C", "current D"), true)
 			stored := s.historyM.Content("pane-1", 0)
-			borrow, err := s.paneSizeM.BeginHistoryRead(context.Background(), "pane-1", "terminal-1")
+			borrow, err := s.paneSizeM.(*panesize.Manager).BeginHistoryRead(context.Background(), "pane-1", "terminal-1")
 			if err != nil {
 				t.Fatal(err)
 			}
-			s.paneSizeM.ForgetHistoryPane("pane-1", "terminal-1")
+			s.paneSizeM.(*panesize.Manager).ForgetHistoryPane("pane-1", "terminal-1")
 			if kind == "obsolete" {
 				_ = borrow.Close()
 				var once sync.Once
-				g.beforeOpen = func() { once.Do(func() { s.paneSizeM.ForgetHistoryPane("pane-1", "terminal-1") }) }
+				g.beforeOpen = func() { once.Do(func() { s.paneSizeM.(*panesize.Manager).ForgetHistoryPane("pane-1", "terminal-1") }) }
 			}
 			t.Cleanup(func() { _ = borrow.Close() })
 			result := executeCapture(t, s, capturePage("current C", "current D"), true)
@@ -294,7 +294,7 @@ func TestLayoutHintDoesNotRequestHistoryRetry(t *testing.T) {
 		t.Fatal("fixture is not hint-positive and parse-negative")
 	}
 	for range 2 {
-		result, err := s.executeHistoryRead(context.Background(), captureRequest(s, false), func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+		result, err := s.executeHistoryRead(context.Background(), captureRequest(s, false), func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 			return herdr.PaneRead{Content: []byte(raw)}, nil
 		})
 		if err != nil || result.Capture.Admitted || result.Response["history_retry"] == true {

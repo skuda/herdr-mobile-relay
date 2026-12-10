@@ -41,6 +41,78 @@ make relay-plugin      # link this checkout as a Herdr plugin
 make stable-setup      # run the stable tunnel wizard with the installed relay
 ```
 
+## Preview the demo
+
+Build the frontend, then generate and serve the static demo on its own
+loopback origin:
+
+```bash
+bun run --cwd frontend build
+demo_dir="$(mktemp -d)/site"
+node frontend/scripts/demo-site.mjs frontend/dist "$demo_dir"
+PORT=4174 node frontend/scripts/browser-server.mjs "$demo_dir"
+```
+
+Open `http://127.0.0.1:4174/`. The demo runs the real phone UI against an
+in-browser sample relay. Terminal and Conversation replies, answers, and agent
+launches are scripted: nothing you type leaves the browser, and reloading
+resets the scene. Pairing, attachments, notifications, Read Aloud playback,
+and updates are unavailable; the sample QR contains only `Herdr demo`.
+
+Keep the demo on a separate origin from the phone app. It needs no live relay
+and does not register a service worker. `make web-deploy` publishes only the
+phone app.
+
+### Deploy the demo
+
+`make demo-deploy` builds the frontend, generates the demo in a temporary
+directory, and publishes it to the separate Cloudflare Pages project
+`herdr-0cv-demo` (`https://demo.herdr-mobile.dev`), on branch `main`. It uses
+the Wrangler version pinned in `Makefile` (`WRANGLER_VERSION`) and does not
+publish `web/`. To deploy to another demo project, use
+`make demo-deploy DEMO_PROJECT=your-demo-project`.
+
+### Regenerate the demo screenshots
+
+Install the frontend dependencies (`bun install --frozen-lockfile --cwd frontend`)
+with Bun and Node.js from [Toolchains](#toolchains). Start Docker with
+`linux/amd64` support (emulation on ARM hosts) and cache the renderer image named
+below for that platform before running the target. The target does not pull
+images. No host browser or relay is needed.
+
+```bash
+make demo-screenshots
+```
+
+This rebuilds the frontend and serves the generated demo on loopback inside
+`mcr.microsoft.com/playwright:v1.63.0-noble` (the Playwright version pinned in
+`frontend/package.json`). The `linux/amd64` container supplies Chromium and its
+system fonts and has no external network. Each shot starts in a fresh 390 × 844
+mobile context at scale 2 with a fixed clock, `en-US` locale, UTC, and the Nord
+theme. Sample activity is dated relative to when the page loads; the fixed
+capture clock keeps those dates the same across runs. The capture drives the
+app's controls and checks that the intended content is in frame and the fonts,
+including Herdr Nerd Symbols, have loaded.
+It also checks the QR JPEG for a dark finder mark and a light margin.
+
+All ten JPEGs must pass the scene and 780 × 1688 size checks in a temporary
+output directory before they replace `frontend/test-results/demo/` captures
+and the matching files in `images/`. A missing scene or font leaves both sets
+unchanged. To verify reproducibility, run twice and check the hashes of both
+sets against the first capture:
+
+```bash
+shots=(home.jpeg terminal.jpeg agent_plan.jpeg conversations.jpeg git-history.jpeg
+       devices.jpeg devices-invite.jpeg devices-qr.jpeg speech.jpeg notifications.jpg)
+hashes="$(mktemp)"
+make demo-screenshots &&
+  (cd frontend/test-results/demo && shasum -a 256 "${shots[@]}") > "$hashes" &&
+  (cd images && shasum -a 256 -c "$hashes") &&
+  make demo-screenshots &&
+  (cd frontend/test-results/demo && shasum -a 256 -c "$hashes") &&
+  (cd images && shasum -a 256 -c "$hashes")
+```
+
 ## Launch deadlines
 
 Agent startup has a 40-second backend budget, followed by at most 12 seconds
@@ -51,22 +123,27 @@ the same request ID replay that result.
 
 ## Profile ownership and installation recovery
 
-Relaunching an agent requires a verified association between its profile and
-terminal, pane, tab and workspace identities. Native conversation discovery or
-rollover does not establish ownership. Verified records are stored privately in
-`profile-ownership.json` under the relay runtime directory, and are usable after
-restart only once an accepted inventory confirms the same target. Pending
-launches, incomplete observations and removed profiles do not authorize relaunch.
-Confirmed disappearance or terminal replacement invalidates the association.
-Read-only access and explicitly requested stop operations remain available when
-ownership is unknown; create a new agent with an explicit profile instead of
-assuming a default executable for an existing pane.
+Clear starts a replacement with the agent's launch profile. A
+verified association between the profile and the terminal, pane, tab and
+workspace identities wins; otherwise the profile matching the agent's reported
+name (including aliases) is used. The replacement runs that profile's command,
+so options from the original command line are not kept. With no matching
+profile, the request is refused without any change.
 
-A corrupt ownership store disables profile-derived relaunch. Preserve it for
-inspection and restore a trusted backup while the relay is stopped. If no backup
-exists, an operator can explicitly archive the damaged file and restart with an
-empty store; only new, verified launches establish ownership again. Do not copy
-records to a replacement terminal or edit a pending launch into a verified one.
+Native conversation discovery or rollover does not establish ownership.
+Verified records are stored privately in `profile-ownership.json` under the
+relay runtime directory, and are usable after restart only once an accepted
+inventory confirms the same target. Pending launches, incomplete observations
+and removed profiles are not verified. Confirmed disappearance or terminal
+replacement invalidates the association. Read-only access and explicitly
+requested stop operations do not need a profile.
+
+A corrupt ownership store disables verified associations, so Clear uses the
+reported agent name. Preserve the store for inspection and restore a
+trusted backup while the relay is stopped. If no backup exists, an operator can
+explicitly archive the damaged file and restart with an empty store; only new,
+verified launches establish ownership again. Do not copy records to a
+replacement terminal or edit a pending launch into a verified one.
 
 Native installers stage definitions and preserve previous files, activation and
 available readiness identity before changing a service. They require both local
@@ -78,8 +155,8 @@ Gateway mode does not require a Cloudflare URL.
 If rollback cannot be confirmed, its private recovery directory remains under
 `$XDG_STATE_HOME/herdr-mobile-relay/recovery` (default
 `~/.local/state/herdr-mobile-relay/recovery`). The `state` file identifies the
-original paths and activation settings; `0`, `1`, and `2` contain any previous
-current definition, legacy definition and environment file. A
+original paths and activation settings; `0` and `1` contain any previous
+definition and environment file. A
 `previous-ready.json` file, when present, records the previous verified runtime
 identity. Inspect the native manager and these files before attempting another
 installation; a retained directory means restoration is uncertain, not healthy.
@@ -108,6 +185,10 @@ Work lands on `dev`: branch from `dev`, open pull requests into `dev`, and make
 sure `make check` passes first. `main` only receives merges of `dev` at release
 time, and a pull request into `main` from any other branch fails its check. See
 `AGENTS.md` for the full branch and release flow.
+
+Issues and pull requests without activity for 23 days are marked stale, and
+closed 7 days later unless someone comments, pushes or updates them
+(`.github/workflows/stale.yml`). Add the `keep-open` label to exempt one.
 
 ## Toolchains
 
@@ -144,7 +225,7 @@ installed once (`sudo dnf install podman`); the image is downloaded on first
 use and remains cached across runs and reboots. A Playwright version upgrade
 fetches the matching new image.
 
-Both browser test commands select the container automatically on Fedora:
+Both browser test commands share one wrapper, `frontend/scripts/run-browser-tests.sh`, and select the container automatically on Fedora:
 
 ```bash
 make frontend-browser                    # Chromium and WebKit UI journeys
@@ -153,24 +234,76 @@ make frontend-browser-attention-release  # Chromium and WebKit relay/attention t
 HERDR_WEB_ROOT=../web bun run --cwd frontend test:browser:attention --project=webkit-attention
 ```
 
-The attention runner keeps Bun, Go, and the isolated relay fixture on the host.
+The attention suite keeps Bun, Go, and the isolated relay fixture on the host.
 Only the WebKit browser runs in the container, with Playwright forwarding its
 loopback traffic to the host's test HTTP and relay WebSocket servers. The
 browser-control port is published only on `127.0.0.1`, on an automatically
-allocated port, and the runner removes its container on exit without removing
-the cached image. Test output and failure traces stay on the host. Ubuntu CI
-continues to use native browsers; `HERDR_WEBKIT_CONTAINER=1` selects Docker for
-hosts that explicitly want containerized WebKit. Directly invoking
-`playwright test --config playwright.attention.config.ts` bypasses the wrapper;
-use the package script or Make target instead.
+allocated port, and the wrapper removes its container on exit without removing
+the cached image. Test output and failure traces stay on the host.
+
+The UI journeys suite runs Chromium on the host and its whole WebKit project
+inside the container (`HERDR_WEBKIT_WORKERS` sets the container's worker count,
+default 2), because some of its tests launch WebKit directly. The wrapper builds
+the demo site on the host first, since the container cannot load the host's
+native Vite bindings, and the container only serves the generated files.
+
+Journeys live in `frontend/tests/browser`, one file per journey, on the fake relay in `frontend/tests/support/journey-relay.ts`.
+
+Ubuntu CI continues to use native browsers; `HERDR_WEBKIT_CONTAINER=1` selects
+Docker for hosts that explicitly want containerized WebKit. Directly invoking
+`playwright test` bypasses the wrapper; use the Make targets or the package
+script instead.
 
 The test-only `cmd/fake-herdr` binary provides deterministic Herdr CLI behavior,
-failure injection, and process-control traces for black-box tests.
+a Herdr socket API (`fake-herdr socket-server`), response barriers, and
+process-control traces for black-box tests.
 
 Installed-PWA device CI is documented in `docs/mobile-device-ci.md`. Its host-only
 check does not replace the real Android Home Screen or iOS Home Screen runs;
 macOS/Xcode is required for iOS, and each destructive device action requires a
 run-owned disposable emulator or simulator marker.
+
+## Grok history fixtures
+
+The Grok fixture builder and regression scenarios contain synthetic content.
+`internal/conversation/testdata/grok/rewind_updates.jsonl` is retained unchanged
+from PR #49 commit `414a5c5306cf2d0f1bd4285ac46cec96266f390e`. That commit
+attributes it to a reduced CLI 1.0.41 capture (ONE/TWO/THREE, rewind, FOUR).
+The original capture is unavailable here; retaining that attribution is not an
+independent live-provenance verification or a current-CLI compatibility claim.
+
+Read-only string inspection of the installed Grok executable during adaptation
+found `SessionUpdate::ImageCompressed`, `rewind_marker`, `target_prompt_index`,
+`SearchReplaceOutput`, `SearchReplaceEditsApplied` and `tool_output_for_prompt`.
+These corroborate protocol names, not complete serialization or replay rules.
+The retained fixture supplies ordinary `session/update` messages and extension
+`_x.ai/session/update` completion/rewind records. Synthetic hook/compression
+records use the extension family; compression precedes the user image/text
+chunks rather than splitting them. Edit fixtures exercise
+`SearchReplace.EditsApplied.tool_output_for_prompt`, not raw file content.
+
+The deterministic suite does not launch Grok or access existing conversations.
+Run `go test ./internal/conversation -run Grok -count=1 -v` for local replay,
+containment, pagination and full-file parsing scenarios; the live test is opt-in.
+
+`TestGrokCLIIntegration` passed with installed CLI 1.0.70 on 2026-11-03,
+confirming the earlier disposable exchange/edit observation. It creates fresh
+sessions, a temporary working directory and isolated mutable state, using the
+owner-authorized native login (including normal token refresh) without copying
+credentials or resuming existing conversations. It verifies production lookup
+and parsing of generated `updates.jsonl`, a user/assistant exchange, an exact
+edit to a disposable file and projection of the actual
+`SearchReplace.EditsApplied.tool_output_for_prompt` result. Observed method
+families were `session/update` for user/assistant chunks and tool calls/updates,
+and `_x.ai/session/update` for completion. Image/compression, hooks, rewind and
+interjection behavior were not live-qualified; their fixture/source coverage
+must not be mistaken for current CLI experiments.
+
+With authorization to use native authentication, reproduce with
+`HERDR_GROK_INTEGRATION=1 go test ./internal/conversation -run '^TestGrokCLIIntegration$' -count=1 -v -timeout 5m`.
+When enabled, missing CLI capabilities, failed exchanges or missing expected
+records fail the test rather than skip it. This live check does not replace the
+broad Go/frontend gates or independent cumulative review.
 
 ## Herdr compatibility checks
 
@@ -198,9 +331,29 @@ workspace membership. It closes panes but never removes Git checkouts or
 branches. Worktree removal remains a separate destructive operation with its
 own dirty-checkout confirmation.
 
-Use the fake Herdr binary or a temporary Unix socket fixture for tests. Do not
-run production Herdr commands or mutate production state while checking these
-paths.
+Coordinator tests use the in-process `fakeBackend` (`internal/coordinator/backend_fake_test.go`),
+which records calls and runs per-method hooks. The poller and event stream tests
+that need the Herdr socket wire use `startSocketFixture`
+(`internal/coordinator/socket_fixture_test.go`). Black-box tests keep the
+`cmd/fake-herdr` binary. Do not run production Herdr commands or mutate
+production state while checking these paths.
+
+## Core backend
+
+`HERDR_RELAY_BACKEND=hc` selects herdr-core instead of the default `herdr`
+backend; `HC_SOCKET_PATH` overrides its session socket. See
+[herdr-core](herdr-core.md) for defaults and manual second-instance operation.
+
+## Isolated core integration test
+
+Run `HERDR_RELAY_HC_INTEGRATION=1 go test -v ./internal/hc ./internal/app -run '^TestRealCore'`
+with `hc` on PATH. The tests start and stop their own core in a temporary directory,
+with a separate session and configuration. They never touch the default core.
+With `pi` on PATH, the run also checks Pi discovery inside a shell and as the
+terminal program, using an isolated Pi configuration. Prompts and activity still
+need a manual check before release; these tests do not start a model turn.
+Without the environment variable or `hc`, these tests skip; Pi discovery also
+skips without `pi`.
 
 ## Phone-side crash diagnostics
 

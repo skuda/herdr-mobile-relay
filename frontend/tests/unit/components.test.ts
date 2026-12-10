@@ -2,7 +2,7 @@ import { tick } from 'svelte';
 import { get } from 'svelte/store';
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import userEvent from '@testing-library/user-event';
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import AgentList from '$components/AgentList.svelte';
 import ConversationHistory from '$components/ConversationHistory.svelte';
 import WorkspaceManager from '$components/WorkspaceManager.svelte';
@@ -10,35 +10,18 @@ import ActivityView from '$components/ActivityView.svelte';
 import QuestionForm from '$components/QuestionForm.svelte';
 import TerminalView from '$components/TerminalView.svelte';
 import LaunchView from '$components/LaunchView.svelte';
-import { CommandError, relayStore } from '$lib/store';
+import { CommandError } from '$lib/command-error';
+import { relayStore } from '$lib/store';
+import { closeWorkspace, listWorktrees, reorderWorkspaceBlock } from '$lib/workspace-commands';
 import { AttachmentBatchController } from '$lib/attachments';
 import { clearPromptDraft } from '$lib/prompt-drafts';
 import { reloadRisk } from '$lib/reload-guard';
 import { targetRefForAgent } from '$lib/resource-id';
 import { hiddenServers, setHomeLayout, setServerHidden } from '$lib/preferences';
 import type { Agent, AgentProfile, CommandResult, QuestionInteraction, RelayConnectionView, RelayWorkspace, SlashCommandCatalog, WorktreeListing } from '$lib/types';
+import { MockWebSocket } from '../support/relay';
 
 const INCOMPLETE_CATALOG_NOTICE = 'Command suggestions may be incomplete because a discovery limit was reached. Typing searches only loaded suggestions; you can still send a command manually.';
-
-class SlashCommandWebSocket {
-  static CONNECTING = 0;
-  static OPEN = 1;
-  static CLOSING = 2;
-  static CLOSED = 3;
-  static instances: SlashCommandWebSocket[] = [];
-  readyState = SlashCommandWebSocket.CONNECTING;
-  protocol = '';
-  sent: string[] = [];
-  onopen: (() => void) | null = null;
-  onclose: ((event?: { code: number }) => void) | null = null;
-  onerror: (() => void) | null = null;
-  onmessage: ((event: { data: string }) => void) | null = null;
-  constructor(readonly url: string) { SlashCommandWebSocket.instances.push(this); }
-  send(payload: string) { this.sent.push(payload); }
-  close() { this.readyState = SlashCommandWebSocket.CLOSED; }
-  open() { this.readyState = SlashCommandWebSocket.OPEN; this.onopen?.(); }
-  message(payload: unknown) { this.onmessage?.({ data: JSON.stringify(payload) }); }
-}
 
 const blockedAgent: Agent = {
   relay_id: 'fedora', relay_label: 'Fedora', raw_pane_id: 'w1:p1', pane_id: 'fedora::w1:p1',
@@ -54,13 +37,28 @@ function launchConnection(agentProfiles: AgentProfile[], hermesProfiles: string[
   return {
     status: 'connected',
     inventory: { state: 'ready' },
-    capabilities: ['directory_browser'],
+    capabilities: ['tab_rename', 'agent_launch', 'directory_browser'],
     agentProfiles,
     hermesProfiles,
   } as unknown as RelayConnectionView;
 }
 
+vi.mock('$lib/workspace-commands', async original => ({ ...await original<typeof import('$lib/workspace-commands')>(), reorderWorkspaceBlock: vi.fn(), closeWorkspace: vi.fn(), listWorktrees: vi.fn() }));
+
 describe('accessible Svelte interactions', () => {
+  beforeEach(() => {
+    vi.mocked(reorderWorkspaceBlock).mockReset();
+    vi.mocked(closeWorkspace).mockReset();
+    vi.mocked(listWorktrees).mockReset();
+  });
+
+  it('offers QR scanning on home only when no computers are configured', async () => {
+    const { rerender } = render(AgentList, { agents: [], relays: [], responding: new Set<string>(), onopen: vi.fn() });
+    expect(screen.getByRole('button', { name: 'Scan QR Code' })).toBeVisible();
+    await rerender({ relays: [{ id: 'fedora', label: 'Fedora', url: 'wss://fedora', token: '' }] });
+    expect(screen.queryByRole('button', { name: 'Scan QR Code' })).not.toBeInTheDocument();
+  });
+
   it('offers explicit browser pairing in the deferred agent-list empty state', async () => {
     const user = userEvent.setup();
     const relay = { id: 'invited', label: 'Invited', url: 'wss://invited.example', token: '' };
@@ -222,11 +220,11 @@ describe('accessible Svelte interactions', () => {
 
   it('filters the full real-store catalog and revalidates each palette opening', async () => {
     const user = userEvent.setup();
-    vi.stubGlobal('WebSocket', SlashCommandWebSocket);
+    vi.stubGlobal('WebSocket', MockWebSocket);
     relayStore.destroy();
     relayStore.relayConfigs.set([]);
     relayStore.addRelay({ label: 'Fedora', url: 'ws://127.0.0.1:8871', token: '' });
-    const socket = SlashCommandWebSocket.instances.at(-1)!;
+    const socket = MockWebSocket.instances.at(-1)!;
     socket.open();
     socket.message({
       type: 'push_config', protocol: 3, version: 'abc123', host: 'fedora',
@@ -596,8 +594,7 @@ describe('accessible Svelte interactions', () => {
     await view.rerender({ agent: updatedAgent });
     expect(screen.getByPlaceholderText('Type filter text…')).toBeEnabled();
     expect(input).toHaveValue('grok');
-    expect(screen.getByRole('button', { name: 'Attach files' })).toBeDisabled();
-    expect(screen.getByRole('button', { name: 'Attach photos' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Attach' })).toBeDisabled();
     await user.click(screen.getByRole('button', { name: 'Send filter text' }));
     expect(send).toHaveBeenCalledExactlyOnceWith(updatedAgent, {
       type: 'send_filter_text', text: 'grok', activity_label: 'Sent filter text',
@@ -620,8 +617,7 @@ describe('accessible Svelte interactions', () => {
       },
     });
     expect(screen.getByPlaceholderText('Type a reply…')).toBeEnabled();
-    expect(screen.getByRole('button', { name: 'Attach files' })).toBeEnabled();
-    expect(screen.getByRole('button', { name: 'Attach photos' })).toBeEnabled();
+    expect(screen.getByRole('button', { name: 'Attach' })).toBeEnabled();
     await user.type(input, '/mo');
     expect(screen.getByRole('listbox', { name: 'Slash commands' })).toBeVisible();
     await user.clear(input);
@@ -681,7 +677,7 @@ describe('accessible Svelte interactions', () => {
     try {
       const input = screen.getByPlaceholderText('Type a reply…');
       expect(input).toBeEnabled();
-      expect(screen.getByRole('button', { name: 'Attach files' })).toBeEnabled();
+      expect(screen.getByRole('button', { name: 'Attach' })).toBeEnabled();
       await user.type(input, '/mo');
       expect(screen.getByRole('listbox', { name: 'Slash commands' })).toBeVisible();
       await user.clear(input);
@@ -723,7 +719,7 @@ describe('accessible Svelte interactions', () => {
         clipboardData: { items: [{ kind: 'file', type: image.type, getAsFile: () => image }] },
       });
       await user.type(input, 'grok');
-      expect(screen.getByRole('button', { name: 'Attach photos' })).toBeDisabled();
+      expect(screen.getByRole('button', { name: 'Attach' })).toBeDisabled();
       await pasteImage();
       for (const fileInput of view.container.querySelectorAll('input[type="file"]')) {
         await fireEvent.change(fileInput, { target: { files: [image] } });
@@ -735,7 +731,7 @@ describe('accessible Svelte interactions', () => {
       expect(input).toHaveValue('grok fast');
 
       await view.rerender({ agent: { ...agent, status: 'done' }, frame: ready });
-      expect(screen.getByRole('button', { name: 'Attach photos' })).toBeEnabled();
+      expect(screen.getByRole('button', { name: 'Attach' })).toBeEnabled();
       await pasteImage();
       await waitFor(() => expect(screen.getByRole('button', { name: 'Restart interrupted files' })).toBeEnabled());
       expect(createUpload).toHaveBeenCalledOnce();
@@ -800,7 +796,7 @@ describe('accessible Svelte interactions', () => {
     expect(screen.getByLabelText('Prompt')).toBeEnabled();
     expect(screen.getByRole('button', { name: 'Send prompt' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Keyboard' })).toBeVisible();
-    expect(screen.getByRole('button', { name: 'Attach files' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Attach' })).toBeDisabled();
     choiceView.unmount();
 
     const unknownView = render(TerminalView, {
@@ -815,7 +811,7 @@ describe('accessible Svelte interactions', () => {
     });
     const terminalInput = screen.getByLabelText('Prompt');
     expect(terminalInput).toBeEnabled();
-    expect(screen.getByRole('button', { name: 'Attach files' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Attach' })).toBeDisabled();
     expect(screen.getByRole('button', { name: 'Enter' })).toBeEnabled();
     expect(screen.queryByText('must not render')).not.toBeInTheDocument();
     await user.type(terminalInput, 'custom weekend');
@@ -824,6 +820,17 @@ describe('accessible Svelte interactions', () => {
     expect(send).not.toHaveBeenCalled();
     unknownView.unmount();
     vi.restoreAllMocks();
+  });
+
+  it('names Rex when its agent inventory has no error detail', () => {
+    render(AgentList, {
+      agents: [], relays: [{ id: 'rex', label: 'Laptop', url: '', token: '' }],
+      connections: new Map([['rex', { status: 'connected', herdrStatus: { product: 'rex' }, inventory: { state: 'error' } } as any]]),
+      responding: new Set<string>(), onopen: vi.fn(),
+    });
+    const warning = screen.getByRole('status', { name: 'Laptop agent inventory unavailable' });
+    expect(warning).toHaveTextContent('its Rex agent inventory is unavailable.');
+    expect(warning).toHaveTextContent('Refresh after checking Rex on that computer.');
   });
 
   it('shows degraded inventory, keeps stale agents visible, and disables approvals', () => {
@@ -1244,6 +1251,37 @@ describe('accessible Svelte interactions', () => {
     });
   });
 
+  it.each([
+    ['workspace_management', true, true, true],
+    ['workspace_rename', true, false, false],
+    ['workspace_reorder', false, true, false],
+  ] as const)('gates workspace controls with %s', async (capability, rename, reorder, manage) => {
+    relayStore.relayConfigs.set([{ id: 'fedora', label: 'Fedora', url: 'wss://fedora', token: '' }]);
+    relayStore.connections.set(new Map([['fedora', {
+      status: 'connected', inventory: { state: 'ready' }, capabilities: [capability],
+    } as never]]));
+    relayStore.workspaces.set([{
+      relay_id: 'fedora', relay_label: 'Fedora', workspace_id: 'w1', number: 1, label: 'Project',
+      focused: false, pane_count: 1, tab_count: 1, active_tab_id: '', agent_status: '', cwd: '/project',
+    }]);
+    try {
+      render(WorkspaceManager);
+      expect(Boolean(screen.queryByRole('button', { name: 'Rename' }))).toBe(rename);
+      expect(Boolean(screen.queryByRole('button', { name: 'Reorder Project' }))).toBe(reorder);
+      expect(Boolean(screen.queryByRole('button', { name: 'Create Workspace' }))).toBe(manage);
+      expect(Boolean(screen.queryByRole('button', { name: 'Close' }))).toBe(manage);
+      expect(Boolean(screen.queryByRole('button', { name: 'Worktrees' }))).toBe(manage);
+      if (rename) {
+        await fireEvent.click(screen.getByRole('button', { name: 'Rename' }));
+        expect(screen.getByDisplayValue('Project')).toBeInTheDocument();
+      }
+    } finally {
+      relayStore.workspaces.set([]);
+      relayStore.connections.set(new Map());
+      relayStore.relayConfigs.set([]);
+    }
+  });
+
   it('drops an optimistic workspace order once an authoritative snapshot changes membership', async () => {
     const workspace = (id: string, label: string): RelayWorkspace => ({
       relay_id: 'fedora', relay_label: 'Fedora', workspace_id: id, number: 1, label,
@@ -1260,7 +1298,7 @@ describe('accessible Svelte interactions', () => {
     relayStore.connections.set(new Map([['fedora', connection as never]]));
     relayStore.workspaces.set([workspace('w1', 'One'), workspace('w2', 'Two')]);
     // A never-settling reorder keeps the optimistic order pending under test.
-    const reorder = vi.spyOn(relayStore, 'reorderWorkspaceBlock')
+    const reorder = vi.mocked(reorderWorkspaceBlock)
       .mockReturnValue(new Promise<CommandResult>(() => {}));
     try {
       const { container } = render(WorkspaceManager);
@@ -1303,7 +1341,7 @@ describe('accessible Svelte interactions', () => {
     relayStore.relayConfigs.set([{ id: 'fedora', label: 'Fedora', url: 'wss://fedora', token: '' }]);
     relayStore.connections.set(new Map([['fedora', connection as never]]));
     relayStore.workspaces.set([primary, child]);
-    const close = vi.spyOn(relayStore, 'closeWorkspace')
+    const close = vi.mocked(closeWorkspace)
       .mockRejectedValueOnce(Object.assign(
         new CommandError('Close the workspace group explicitly'),
         { data: { code: 'workspace_group_close_required', workspace_ids: ['w1', 'w2'] } },
@@ -1364,7 +1402,7 @@ describe('accessible Svelte interactions', () => {
     relayStore.workspaces.set([alphaPrimary, alphaChild, betaPrimary, betaChild]);
     let rejectClose!: (reason?: unknown) => void;
     const pending = new Promise<CommandResult>((_resolve, reject) => { rejectClose = reject; });
-    const close = vi.spyOn(relayStore, 'closeWorkspace').mockReturnValue(pending);
+    const close = vi.mocked(closeWorkspace).mockReturnValue(pending);
     try {
       render(WorkspaceManager);
       await vi.waitFor(() => expect(screen.getAllByRole('button', { name: 'Close' }).length).toBeGreaterThan(0));
@@ -1407,7 +1445,7 @@ describe('accessible Svelte interactions', () => {
     relayStore.relayConfigs.set([{ id: 'fedora', label: 'Fedora', url: 'wss://fedora', token: '' }]);
     relayStore.connections.set(new Map([['fedora', connection as never]]));
     relayStore.workspaces.set([primary, child]);
-    const close = vi.spyOn(relayStore, 'closeWorkspace').mockRejectedValue(
+    const close = vi.mocked(closeWorkspace).mockRejectedValue(
       Object.assign(new CommandError('Close the workspace group explicitly'), {
         data: { code: 'workspace_group_close_required', workspace_ids: ['w1', 'w2'] },
       }),
@@ -1436,7 +1474,7 @@ describe('accessible Svelte interactions', () => {
       { id: 'slow', label: 'Slow', url: 'wss://slow', token: '' },
     ]);
     const ready = {
-      status: 'connected', inventory: { state: 'ready' }, capabilities: [], agentProfiles: [],
+      status: 'connected', inventory: { state: 'ready' }, capabilities: ['agent_launch'], agentProfiles: [],
     } as unknown as RelayConnectionView;
     relayStore.connections.set(new Map([['fast', ready as never]]));
     try {
@@ -1462,7 +1500,7 @@ describe('accessible Svelte interactions', () => {
   ])('offers Start Agent only for a project folder: %s', async (_case, cwd, shown, load, refused) => {
     const hint = 'Agents cannot start in the home folder itself. Tap the folder above to pick a project folder.';
     const connection = {
-      status: 'connected', inventory: { state: 'ready' }, capabilities: ['directory_browser'],
+      status: 'connected', inventory: { state: 'ready' }, capabilities: ['directory_browser', 'agent_launch'],
       agentProfiles: [{ id: 'claude', label: 'Claude Code' }],
       directoryBrowser: shown, directoryLoading: false, directoryError: '',
     } as unknown as RelayConnectionView;
@@ -1614,7 +1652,7 @@ describe('accessible Svelte interactions', () => {
     relayStore.workspaces.set([workspace('w1', 'One'), workspace('w2', 'Two')]);
     let releaseFirst = (_: WorktreeListing) => {};
     const first = new Promise<WorktreeListing>((resolve) => { releaseFirst = resolve; });
-    const list = vi.spyOn(relayStore, 'listWorktrees')
+    const list = vi.mocked(listWorktrees)
       .mockImplementationOnce(() => first)
       .mockImplementationOnce(() => Promise.resolve(listing('two', 'feature-two')));
     try {

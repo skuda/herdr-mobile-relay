@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/0cv/herdr-mobile-relay/internal/launchd"
+	"github.com/0cv/herdr-mobile-relay/internal/workerjob"
 )
 
 const (
@@ -73,15 +74,6 @@ func TestUpdateWorkerJobForwardsAppDeploymentConfiguration(t *testing.T) {
 	if !maps.Equal(job.Environment, wantEnvironment) {
 		t.Fatalf("environment = %#v, want %#v", job.Environment, wantEnvironment)
 	}
-
-	linuxArgs := []string{"--user", "--collect", "--unit=" + job.Label}
-	for _, assignment := range assignments {
-		linuxArgs = append(linuxArgs, "--setenv="+assignment)
-	}
-	linuxArgs = append(linuxArgs, "/opt/relay", "update-worker", "/tmp/job.json")
-	if args := systemdRunArgs(job); !slices.Equal(args, linuxArgs) {
-		t.Fatalf("systemd-run args = %#v, want %#v", args, linuxArgs)
-	}
 }
 
 func TestManagerCheckPreservesActiveUpdateState(t *testing.T) {
@@ -104,6 +96,7 @@ func TestManagerCheckPreservesActiveUpdateState(t *testing.T) {
 		"1.2.3",
 		currentTestRevision,
 		"http://127.0.0.1:8375/healthz",
+		"",
 	)
 	transport := blockingRoundTripper{started: make(chan struct{}), release: make(chan struct{})}
 	manager.client = &http.Client{Transport: transport}
@@ -129,12 +122,13 @@ func TestManagerCheckRecoversStaleWorkerState(t *testing.T) {
 		"1.2.3",
 		currentTestRevision,
 		"http://127.0.0.1:8375/healthz",
+		"",
 	)
 	if err := writeState(filepath.Join(runtimeDir, "update-state.json"), State{
 		State:          "installing",
 		TargetVersion:  "1.2.4",
 		TargetRevision: nextTestRevision,
-		StartedAt:      time.Now().Add(-updateStartupGrace - time.Second).UTC().Format(time.RFC3339),
+		StartedAt:      time.Now().Add(-workerjob.StartupGrace - time.Second).UTC().Format(time.RFC3339),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -169,8 +163,6 @@ func TestManagerReconcilesStaleAvailableStateFromPreviousRuntime(t *testing.T) {
 		UpstreamRevision:  nextTestRevision,
 		TargetVersion:     "0.10.1",
 		TargetRevision:    nextTestRevision,
-		Mode:              "plugin",
-		Eligible:          true,
 		CanInstall:        true,
 	}); err != nil {
 		t.Fatal(err)
@@ -183,6 +175,7 @@ func TestManagerReconcilesStaleAvailableStateFromPreviousRuntime(t *testing.T) {
 		"0.10.1",
 		nextTestRevision,
 		"http://127.0.0.1:8375/healthz",
+		"",
 	)
 	state := manager.State()
 	if state.State != "current" || state.CanInstall ||
@@ -208,19 +201,74 @@ func TestManagerEligibilityRequiresReleasedBuildAndHerdr(t *testing.T) {
 		version:  "1.2.3",
 		revision: currentTestRevision,
 	}
-	if eligible, mode, reason := manager.eligibility(); !eligible || mode != "plugin" || reason != "" {
-		t.Fatalf("eligible build rejected: eligible=%v mode=%q reason=%q", eligible, mode, reason)
+	if eligible, reason := manager.CanUpdate(); !eligible || reason != "" {
+		t.Fatalf("eligible build rejected: eligible=%v reason=%q", eligible, reason)
 	}
 
 	manager.version = "v1.2.3-dev"
-	if eligible, _, reason := manager.eligibility(); eligible || !strings.Contains(reason, "released") {
+	if eligible, reason := manager.CanUpdate(); eligible || !strings.Contains(reason, "released") {
 		t.Fatalf("development build accepted: eligible=%v reason=%q", eligible, reason)
 	}
 
 	manager.version = "1.2.3"
 	manager.herdrBin = filepath.Join(t.TempDir(), "missing-herdr")
-	if eligible, _, reason := manager.eligibility(); eligible || !strings.Contains(reason, "unavailable") {
+	if eligible, reason := manager.CanUpdate(); eligible || !strings.Contains(reason, "unavailable") {
 		t.Fatalf("missing Herdr accepted: eligible=%v reason=%q", eligible, reason)
+	}
+}
+
+func TestNativeUpdateRequiresInstalledService(t *testing.T) {
+	manager := &Manager{nativeBackend: "hc", version: "1.2.3", revision: currentTestRevision}
+	t.Setenv("HERDR_RELAY_INSTALLED_SERVICE", "")
+	if eligible, reason := manager.CanUpdate(); eligible || !strings.Contains(reason, "install.sh") {
+		t.Fatalf("foreground: %v, %q", eligible, reason)
+	}
+	t.Setenv("HERDR_RELAY_INSTALLED_SERVICE", "1")
+	if eligible, reason := manager.CanUpdate(); !eligible || reason != "" {
+		t.Fatalf("service: %v, %q", eligible, reason)
+	}
+}
+
+func TestNativeUpdateRequiresCurrentReleaseToMatchRunningRelay(t *testing.T) {
+	t.Setenv("HERDR_RELAY_INSTALLED_SERVICE", "1")
+	root := t.TempDir()
+	manager := NewManager(root, t.TempDir(), "", "1.2.3", currentTestRevision, "http://127.0.0.1/healthz", "rex")
+	if err := writeState(manager.statePath(), State{
+		State:            "available",
+		AvailableVersion: "1.2.4",
+		TargetRevision:   nextTestRevision,
+		CanInstall:       true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	for _, test := range []struct {
+		name, version, revision string
+	}{
+		{"matches", "1.2.3", strings.ToUpper(currentTestRevision)},
+		{"different version", "1.2.4", currentTestRevision},
+		{"different revision", "1.2.3", nextTestRevision},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			current := filepath.Join(root, "releases", test.name)
+			writeWorkerTestRelease(t, current, test.version, test.revision)
+			if err := Activate(root, current); err != nil {
+				t.Fatal(err)
+			}
+			state := manager.State()
+			if test.name == "matches" {
+				if state.State != "available" || !state.CanInstall || state.Reason != "" {
+					t.Fatalf("matching release: %#v", state)
+				}
+				return
+			}
+			if state.State != "blocked" || state.CanInstall || !strings.Contains(state.Reason, "Restart the relay to finish the manual install") {
+				t.Fatalf("mismatched release: %#v", state)
+			}
+			if _, scheduled, err := manager.Schedule(t.Context(), state.AvailableVersion, state.TargetRevision, false, ""); err == nil ||
+				err.Error() != state.Reason || scheduled != state {
+				t.Fatalf("schedule result = %#v, error = %v", scheduled, err)
+			}
+		})
 	}
 }
 
@@ -246,6 +294,7 @@ func TestFetchReleaseRequiresExactTagCommit(t *testing.T) {
 		"1.2.3",
 		currentTestRevision,
 		"http://127.0.0.1:8375/healthz",
+		"",
 	)
 	manager.apiBase = server.URL
 	manager.client = server.Client()
@@ -344,6 +393,7 @@ func TestFetchReleaseFallsBackToLatestReleaseRedirectAfterAPIFailure(t *testing.
 				"1.2.3",
 				currentTestRevision,
 				"http://127.0.0.1:8375/healthz",
+				"",
 			)
 			manager.apiBase = api.URL
 			manager.webBase = web.URL
@@ -381,6 +431,7 @@ func TestManagerSchedulesExactHerdrPluginJob(t *testing.T) {
 		"1.2.3",
 		currentTestRevision,
 		"http://127.0.0.1:8375/healthz",
+		"",
 	)
 	manager.state = State{
 		State:             "available",
@@ -388,8 +439,6 @@ func TestManagerSchedulesExactHerdrPluginJob(t *testing.T) {
 		AvailableRevision: shortRevision(nextTestRevision),
 		TargetVersion:     "1.2.4",
 		TargetRevision:    nextTestRevision,
-		Mode:              "plugin",
-		Eligible:          true,
 		CanInstall:        true,
 	}
 	manager.metadata = releaseMetadata{Version: "1.2.4", Revision: nextTestRevision}
@@ -415,7 +464,7 @@ func TestManagerSchedulesExactHerdrPluginJob(t *testing.T) {
 	if state.State != "scheduled" || jobID != filepath.Base(launchedPath) {
 		t.Fatalf("schedule result = %q, %#v", jobID, state)
 	}
-	job, err := loadJob(launchedPath)
+	job, err := workerjob.Load[Job](launchedPath, "update")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -446,14 +495,13 @@ func TestManagerSweepsFinishedWorkersBeforeLaunchAndOnCheck(t *testing.T) {
 		"1.2.3",
 		currentTestRevision,
 		"http://127.0.0.1:8375/healthz",
+		"",
 	)
 	manager.state = State{
 		State:            "available",
 		AvailableVersion: "1.2.4",
 		TargetVersion:    "1.2.4",
 		TargetRevision:   nextTestRevision,
-		Mode:             "plugin",
-		Eligible:         true,
 		CanInstall:       true,
 	}
 	manager.metadata = releaseMetadata{Version: "1.2.4", Revision: nextTestRevision}
@@ -487,7 +535,7 @@ func TestManagerRecoversOrphanedPluginUpdateState(t *testing.T) {
 			root := t.TempDir()
 			releaseRoot := filepath.Join(root, "installed")
 			runtimeDir := filepath.Join(root, "runtime")
-			started := time.Now().Add(-updateStartupGrace - time.Second).UTC().Format(time.RFC3339)
+			started := time.Now().Add(-workerjob.StartupGrace - time.Second).UTC().Format(time.RFC3339)
 			if err := writeState(filepath.Join(runtimeDir, "update-state.json"), State{
 				State:          stateName,
 				TargetVersion:  "1.2.4",
@@ -504,6 +552,7 @@ func TestManagerRecoversOrphanedPluginUpdateState(t *testing.T) {
 				"1.2.3",
 				currentTestRevision,
 				"http://127.0.0.1/healthz",
+				"",
 			)
 			state := manager.State()
 			if state.State != "failed" ||
@@ -522,7 +571,7 @@ func TestManagerPreservesUpdateStateOwnedByWorker(t *testing.T) {
 	if err := os.MkdirAll(releaseRoot, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	lock, err := acquireLock(filepath.Join(releaseRoot, "update.lock"))
+	lock, err := workerjob.Lock(filepath.Join(releaseRoot, "update.lock"), ErrConcurrent)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -543,6 +592,7 @@ func TestManagerPreservesUpdateStateOwnedByWorker(t *testing.T) {
 		"1.2.3",
 		currentTestRevision,
 		"http://127.0.0.1/healthz",
+		"",
 	)
 	if state := manager.State(); state.State != "installing" || state.Error != "" {
 		t.Fatalf("state = %#v", state)
@@ -569,6 +619,7 @@ func TestManagerAllowsScheduledUpdateStartupGrace(t *testing.T) {
 		"1.2.3",
 		currentTestRevision,
 		"http://127.0.0.1/healthz",
+		"",
 	)
 	if state := manager.State(); state.State != "scheduled" {
 		t.Fatalf("state = %#v", state)
@@ -594,6 +645,7 @@ func TestManagerReconcilesCompletedPluginUpdateAfterRestart(t *testing.T) {
 		"1.2.4",
 		strings.ToUpper(nextTestRevision),
 		"http://127.0.0.1/healthz",
+		"",
 	)
 	state := manager.State()
 	if state.State != "succeeded" ||
@@ -624,6 +676,7 @@ func TestManagerReconcilesFailedInstalledPluginUpdate(t *testing.T) {
 		"1.2.4",
 		nextTestRevision,
 		"http://127.0.0.1/healthz",
+		"",
 	)
 	state := manager.State()
 	if state.State != "succeeded" ||
@@ -656,6 +709,7 @@ func TestManagerPreservesFailedPluginUpdateError(t *testing.T) {
 		"1.2.3",
 		currentTestRevision,
 		"http://127.0.0.1/healthz",
+		"",
 	)
 	state := manager.State()
 	if state.State != "failed" || state.Error != originalError {
@@ -682,6 +736,7 @@ func TestManagerStateDoesNotBlockOnReleaseCheckNetwork(t *testing.T) {
 		"1.2.3",
 		currentTestRevision,
 		"http://127.0.0.1:8375/healthz",
+		"",
 	)
 	transport := blockingRoundTripper{started: make(chan struct{}), release: make(chan struct{})}
 	manager.client = &http.Client{Transport: transport}

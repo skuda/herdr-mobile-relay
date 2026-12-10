@@ -12,36 +12,30 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
-	"github.com/0cv/herdr-mobile-relay/internal/childenv"
+	"github.com/0cv/herdr-mobile-relay/internal/appdeploy"
+	"github.com/0cv/herdr-mobile-relay/internal/atomicfile"
 	"github.com/0cv/herdr-mobile-relay/internal/launchd"
-	relayrelease "github.com/0cv/herdr-mobile-relay/internal/release"
+	"github.com/0cv/herdr-mobile-relay/internal/workerjob"
 )
 
 const canonicalAPI = "https://api.github.com/repos/0cv/herdr-mobile-relay"
 const canonicalWeb = "https://github.com/0cv/herdr-mobile-relay"
 
-var appDeployEnvironmentKeys = [...]string{
-	"HERDR_APP_DEPLOY_ORIGIN",
-	"HERDR_CLOUDFLARE_PAGES_PROJECT",
-	"HERDR_CLOUDFLARE_PAGES_BRANCH",
-	"HERDR_APP_DEPLOY_NPX",
-	"HERDR_APP_DEPLOY_NODE_DIR",
-	"HERDR_RELAY_ENV",
-	"HERDR_PLUGIN_CONFIG_DIR",
-	"HERDR_GITHUB_TOKEN_FILE",
-}
+var updateEnvironmentKeys = append(slices.Clone(appdeploy.EnvironmentKeys), "HERDR_GITHUB_TOKEN_FILE")
 
 var sweepWorkers = launchd.SweepWorkers
 
 var semverPattern = regexp.MustCompile(`^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$`)
 
 type Manager struct {
+	nativeBackend string
+
 	releaseRoot string
 	runtimeDir  string
 	herdrBin    string
@@ -89,7 +83,7 @@ type gitObject struct {
 	} `json:"object,omitempty"`
 }
 
-func NewManager(releaseRoot, runtimeDir, herdrBin, version, revision, healthURL string) *Manager {
+func NewManager(releaseRoot, runtimeDir, herdrBin, version, revision, healthURL, backend string) *Manager {
 	manager := &Manager{
 		releaseRoot: releaseRoot,
 		runtimeDir:  runtimeDir,
@@ -103,12 +97,14 @@ func NewManager(releaseRoot, runtimeDir, herdrBin, version, revision, healthURL 
 			Timeout: 15 * time.Second,
 		},
 	}
+	if backend == "hc" || backend == "rex" {
+		manager.nativeBackend = backend
+	}
 	if tokenFile := strings.TrimSpace(os.Getenv("HERDR_GITHUB_TOKEN_FILE")); filepath.IsAbs(tokenFile) {
 		manager.tokenFile = filepath.Clean(tokenFile)
 	}
 	manager.launch = manager.launchWorker
-	manager.state = manager.loadState()
-	manager.recoverOrphan(true)
+	manager.reconcile(true)
 	manager.state = manager.loadState()
 	return manager
 }
@@ -116,18 +112,15 @@ func NewManager(releaseRoot, runtimeDir, herdrBin, version, revision, healthURL 
 func (m *Manager) State() State {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.recoverOrphan(false)
-	state := m.loadState()
-	if state.State != "" {
-		m.state = state
-	}
+	m.reconcile(false)
+	m.state = m.loadState()
 	return m.publicState(m.state)
 }
 
 func (m *Manager) Check(ctx context.Context) State {
 	_ = sweepWorkers(ctx)
 	m.mu.Lock()
-	m.recoverOrphan(false)
+	m.reconcile(false)
 	current := m.loadState()
 	if transientUpdateState(current.State) {
 		m.state = current
@@ -150,7 +143,7 @@ func (m *Manager) Check(ctx context.Context) State {
 	metadata, err := m.fetchRelease(ctx)
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.recoverOrphan(false)
+	m.reconcile(false)
 	current = m.loadState()
 	if transientUpdateState(current.State) {
 		m.state = current
@@ -159,7 +152,6 @@ func (m *Manager) Check(ctx context.Context) State {
 	if err != nil {
 		m.state.State = "failed"
 		m.state.CanInstall = false
-		m.state.Eligible = false
 		m.state.Error = safeError(err)
 		m.state.CheckedAt = time.Now().Unix()
 		_ = writeState(m.statePath(), m.state)
@@ -167,7 +159,7 @@ func (m *Manager) Check(ctx context.Context) State {
 	}
 	m.metadata = metadata
 	newer := NewerVersion(metadata.Version, m.version)
-	eligible, mode, reason := m.eligibility()
+	eligible, reason := m.CanUpdate()
 	m.state = State{
 		State:            "current",
 		CurrentVersion:   m.version,
@@ -175,9 +167,6 @@ func (m *Manager) Check(ctx context.Context) State {
 		UpstreamVersion:  metadata.Version,
 		UpstreamRevision: metadata.Revision,
 		CheckedAt:        time.Now().Unix(),
-		Target:           relayrelease.CurrentTarget(),
-		Mode:             mode,
-		Eligible:         eligible,
 		CanInstall:       newer && eligible,
 		Reason:           "",
 	}
@@ -205,16 +194,17 @@ func (m *Manager) Schedule(
 ) (string, State, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	current := m.loadState()
-	if current.State != "" {
-		m.state = current
+	m.reconcile(false)
+	m.state = m.loadState()
+	if eligible, reason := m.CanUpdate(); !eligible {
+		return "", m.publicState(m.state), errors.New(reason)
 	}
-	if m.state.State != "available" || !m.state.CanInstall {
-		reason := m.state.Reason
+	if state := m.publicState(m.state); state.State != "available" || !state.CanInstall {
+		reason := state.Reason
 		if reason == "" {
 			reason = "No installable update is available"
 		}
-		return "", m.publicState(m.state), errors.New(reason)
+		return "", state, errors.New(reason)
 	}
 	if expectedVersion != m.state.AvailableVersion || expectedRevision != m.state.TargetRevision {
 		return "", m.publicState(m.state), errors.New("The advertised update changed; check again before installing")
@@ -233,6 +223,7 @@ func (m *Manager) Schedule(
 	job := Job{
 		ReleaseRoot:       m.releaseRoot,
 		HerdrBin:          m.herdrBin,
+		NativeBackend:     m.nativeBackend,
 		TargetVersion:     m.metadata.Version,
 		TargetRevision:    m.metadata.Revision,
 		StatePath:         m.statePath(),
@@ -245,7 +236,6 @@ func (m *Manager) Schedule(
 	}
 	m.state.State = "scheduled"
 	m.state.CanInstall = false
-	m.state.Eligible = true
 	m.state.Reason = ""
 	m.state.Error = ""
 	m.state.StartedAt = time.Now().UTC().Format(time.RFC3339)
@@ -480,46 +470,32 @@ func (m *Manager) token() string {
 	return ""
 }
 
-func (m *Manager) eligibility() (bool, string, string) {
+func (m *Manager) CanUpdate() (bool, string) {
+	if m.nativeBackend != "" && os.Getenv("HERDR_RELAY_INSTALLED_SERVICE") != "1" {
+		return false, "Phone updates require an installed background relay service; update manually with install.sh and restart Quick Start"
+	}
 	if !semverPattern.MatchString(m.version) || !validRevision(m.revision) {
-		return false, "unsupported", "Managed updates require a released relay build"
+		return false, "Managed updates require a released relay build"
+	}
+	if m.nativeBackend != "" {
+		return true, ""
 	}
 	if !filepath.IsAbs(m.herdrBin) {
-		return false, "unsupported", "Managed updates require an absolute Herdr executable path"
+		return false, "Managed updates require an absolute Herdr executable path"
 	}
 	info, err := os.Stat(m.herdrBin)
 	if err != nil || info.IsDir() || info.Mode()&0o111 == 0 {
-		return false, "unsupported", "The Herdr executable is unavailable"
+		return false, "The Herdr executable is unavailable"
 	}
-	return true, "plugin", ""
+	return true, ""
 }
 
 func updateWorkerJob(
 	executable, jobPath string,
 	lookupEnv func(string) (string, bool),
 ) launchd.Job {
-	environment := make(map[string]string, len(appDeployEnvironmentKeys))
-	for _, key := range appDeployEnvironmentKeys {
-		value, present := lookupEnv(key)
-		if present && strings.TrimSpace(value) != "" {
-			environment[key] = value
-		}
-	}
-	return launchd.Job{
-		Label:       fmt.Sprintf("%s%d", launchd.UpdateWorkerPrefix, time.Now().UnixNano()),
-		Program:     []string{executable, "update-worker", jobPath},
-		Environment: environment,
-	}
-}
-
-func systemdRunArgs(job launchd.Job) []string {
-	args := []string{"--user", "--collect", "--unit=" + job.Label}
-	for _, key := range appDeployEnvironmentKeys {
-		if value, forwarded := job.Environment[key]; forwarded {
-			args = append(args, "--setenv="+key+"="+value)
-		}
-	}
-	return append(args, job.Program...)
+	program := []string{executable, "update-worker", jobPath}
+	return launchd.NewJob(launchd.UpdateWorkerPrefix, program, updateEnvironmentKeys, lookupEnv)
 }
 
 func (m *Manager) launchWorker(ctx context.Context, jobPath string) error {
@@ -528,85 +504,57 @@ func (m *Manager) launchWorker(ctx context.Context, jobPath string) error {
 		return err
 	}
 	job := updateWorkerJob(executable, jobPath, os.LookupEnv)
-	if runtime.GOOS == "darwin" {
-		if err := launchd.Bootstrap(ctx, m.runtimeDir, job); err != nil {
-			return fmt.Errorf("schedule update worker: %w", err)
-		}
-		return nil
-	}
-	output, err := childenv.CommandContext(ctx, "systemd-run", systemdRunArgs(job)...).CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("schedule update worker: %s: %s", err, compact(string(output), 300))
+	if err := launchd.Start(ctx, m.runtimeDir, job); err != nil {
+		return fmt.Errorf("schedule update worker: %w", err)
 	}
 	return nil
 }
 
 func (m *Manager) loadState() State {
+	checking := State{
+		State:           "checking",
+		CurrentVersion:  m.version,
+		CurrentRevision: m.revision,
+	}
 	data, err := os.ReadFile(m.statePath())
 	if err != nil {
-		return State{
-			State:           "checking",
-			CurrentVersion:  m.version,
-			CurrentRevision: m.revision,
-			Target:          relayrelease.CurrentTarget(),
-		}
+		return checking
 	}
 	var state State
 	if json.Unmarshal(data, &state) != nil || !validState(state.State) {
-		return State{
-			State:           "checking",
-			CurrentVersion:  m.version,
-			CurrentRevision: m.revision,
-			Target:          relayrelease.CurrentTarget(),
-		}
+		return checking
 	}
 	state.CurrentVersion = m.version
 	state.CurrentRevision = m.revision
-	if (transientUpdateState(state.State) ||
-		(state.State == "failed" && state.StartedAt != "")) &&
-		state.TargetVersion == m.version &&
-		strings.EqualFold(state.TargetRevision, m.revision) {
-		state.CanInstall = false
-		state.Eligible = true
-		state.Mode = "plugin"
-		state.Error = ""
-		if state.FinishedAt == "" {
-			state.FinishedAt = time.Now().UTC().Format(time.RFC3339)
-		}
-		_ = writeState(m.statePath(), state)
+	if state.State != "available" && state.State != "blocked" {
 		return state
 	}
-	if state.State == "available" || state.State == "blocked" {
-		candidate := state.AvailableVersion
-		if candidate == "" {
-			candidate = state.TargetVersion
-		}
-		if !NewerVersion(candidate, m.version) {
-			upstreamVersion := state.UpstreamVersion
-			if upstreamVersion == "" {
-				upstreamVersion = candidate
-			}
-			upstreamRevision := state.UpstreamRevision
-			if upstreamRevision == "" {
-				upstreamRevision = state.TargetRevision
-			}
-			return State{
-				State:            "current",
-				CurrentVersion:   m.version,
-				CurrentRevision:  m.revision,
-				UpstreamVersion:  upstreamVersion,
-				UpstreamRevision: upstreamRevision,
-				CheckedAt:        state.CheckedAt,
-				Target:           relayrelease.CurrentTarget(),
-				Mode:             state.Mode,
-				Eligible:         state.Eligible,
-			}
-		}
+	candidate := state.AvailableVersion
+	if candidate == "" {
+		candidate = state.TargetVersion
 	}
-	return state
+	if NewerVersion(candidate, m.version) {
+		return state
+	}
+	upstreamVersion := state.UpstreamVersion
+	if upstreamVersion == "" {
+		upstreamVersion = candidate
+	}
+	upstreamRevision := state.UpstreamRevision
+	if upstreamRevision == "" {
+		upstreamRevision = state.TargetRevision
+	}
+	return State{
+		State:            "current",
+		CurrentVersion:   m.version,
+		CurrentRevision:  m.revision,
+		UpstreamVersion:  upstreamVersion,
+		UpstreamRevision: upstreamRevision,
+		CheckedAt:        state.CheckedAt,
+	}
 }
 
-func (m *Manager) recoverOrphan(includeScheduled bool) {
+func (m *Manager) reconcile(includeScheduled bool) {
 	statePath := m.statePath()
 	state, err := readState(statePath)
 	if err != nil {
@@ -617,13 +565,11 @@ func (m *Manager) recoverOrphan(includeScheduled bool) {
 	if !reconcilable {
 		return
 	}
-	if state.TargetVersion == m.version &&
+	if m.nativeBackend == "" && state.TargetVersion == m.version &&
 		strings.EqualFold(state.TargetRevision, m.revision) {
 		state.State = "succeeded"
 		state.CurrentVersion = m.version
 		state.CurrentRevision = m.revision
-		state.Mode = "plugin"
-		state.Eligible = true
 		state.CanInstall = false
 		state.Error = ""
 		state.FinishedAt = time.Now().UTC().Format(time.RFC3339)
@@ -634,7 +580,7 @@ func (m *Manager) recoverOrphan(includeScheduled bool) {
 		return
 	}
 	started, startedErr := time.Parse(time.RFC3339, state.StartedAt)
-	if startedErr == nil && time.Since(started) < updateStartupGrace {
+	if startedErr == nil && time.Since(started) < workerjob.StartupGrace {
 		return
 	}
 	if state.State == "scheduled" && !includeScheduled && startedErr != nil {
@@ -646,19 +592,26 @@ func (m *Manager) recoverOrphan(includeScheduled bool) {
 	if err := os.MkdirAll(m.releaseRoot, 0o700); err != nil {
 		return
 	}
-	lock, err := acquireLock(filepath.Join(m.releaseRoot, "update.lock"))
-	if err != nil {
-		return
-	}
-
-	state.State = "failed"
-	state.FinishedAt = time.Now().UTC().Format(time.RFC3339)
-	state.Error = "Herdr plugin update worker stopped before completion; run the update again"
-	_ = writeState(statePath, state)
-	_ = lock.Close()
+	workerjob.RecoverOrphan(filepath.Join(m.releaseRoot, "update.lock"), func() {
+		if latest, err := readState(statePath); err != nil || latest != state {
+			return
+		}
+		state.State = "failed"
+		state.FinishedAt = time.Now().UTC().Format(time.RFC3339)
+		state.Error = "Relay update worker stopped before completion; run the update again"
+		_ = writeState(statePath, state)
+	})
 }
 
 func (m *Manager) publicState(state State) State {
+	if m.nativeBackend != "" && state.State == "available" {
+		_, installed, err := loadCurrentRelease(m.releaseRoot)
+		if err != nil || !matchesReleaseIdentity(installed, m.version, m.revision) {
+			state.State = "blocked"
+			state.CanInstall = false
+			state.Reason = "Restart the relay to finish the manual install before updating from the phone"
+		}
+	}
 	state.CurrentVersion = m.version
 	state.CurrentRevision = m.revision
 	state.Error = compact(state.Error, 500)
@@ -707,8 +660,7 @@ func parseSemver(value string) ([3]int, bool) {
 func validState(value string) bool {
 	switch value {
 	case "current", "checking", "available", "blocked", "scheduled", "preparing",
-		"deploying_app", "installing", "restarting", "recovering", "succeeded",
-		"failed", "rolled_back", "unsupported":
+		"deploying_app", "installing", "restarting", "succeeded", "failed":
 		return true
 	default:
 		return false
@@ -717,7 +669,7 @@ func validState(value string) bool {
 
 func transientUpdateState(value string) bool {
 	switch value {
-	case "scheduled", "preparing", "deploying_app", "installing", "restarting", "recovering":
+	case "scheduled", "preparing", "deploying_app", "installing", "restarting":
 		return true
 	default:
 		return false
@@ -744,35 +696,6 @@ func shortRevision(value string) string {
 }
 
 func writeJSONAtomic(filename string, value any) error {
-	data, err := json.MarshalIndent(value, "", "  ")
-	if err != nil {
-		return err
-	}
-	data = append(data, '\n')
-	directory := filepath.Dir(filename)
-	if err := os.MkdirAll(directory, 0o700); err != nil {
-		return err
-	}
-	temp, err := os.CreateTemp(directory, "."+filepath.Base(filename)+".")
-	if err != nil {
-		return err
-	}
-	tempName := temp.Name()
-	defer os.Remove(tempName)
-	if err := temp.Chmod(0o600); err != nil {
-		temp.Close()
-		return err
-	}
-	if _, err := temp.Write(data); err != nil {
-		temp.Close()
-		return err
-	}
-	if err := temp.Sync(); err != nil {
-		temp.Close()
-		return err
-	}
-	if err := temp.Close(); err != nil {
-		return err
-	}
-	return os.Rename(tempName, filename)
+	_, err := atomicfile.WriteJSON(filename, value, 0o600)
+	return err
 }

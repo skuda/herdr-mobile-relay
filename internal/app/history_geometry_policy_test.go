@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/0cv/herdr-mobile-relay/internal/conversation"
 	"github.com/0cv/herdr-mobile-relay/internal/coordinator"
 	"github.com/0cv/herdr-mobile-relay/internal/herdr"
 	"github.com/0cv/herdr-mobile-relay/internal/history"
@@ -64,7 +65,7 @@ func TestPhysicalHistoryObservedEligibilityChangeRejectsAdmission(t *testing.T) 
 		t.Run(departure, func(t *testing.T) {
 			s, _, _ := countingGeometryServer(t, true)
 			request := captureRequest(s, true)
-			result, err := s.executeHistoryRead(context.Background(), request, func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+			result, err := s.executeHistoryRead(context.Background(), request, func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 				if departure == "absent" {
 					s.state.CommitInventory(nil, s.state.RevisionCounter())
 				} else {
@@ -158,8 +159,8 @@ func TestLegacyHistoryWritersDoNoReadGeometry(t *testing.T) {
 				before := g.calls()
 				switch writer {
 				case "owner", "non-owner":
-					message := map[string]any{"pane_id": "pane-1", "format": "ansi", "lines": 1000}
-					s.applyPaneReadLease(writer, message)
+					message := coordinator.PaneReadRequest{PaneID: "pane-1", Format: "ansi", Lines: 1000}
+					s.applyPaneReadLease(writer, &message)
 					response := s.readPaneResponse(context.Background(), message)
 					if response["error"] != nil || response["content"] != raw {
 						t.Fatalf("legacy display=%+v", response)
@@ -170,7 +171,7 @@ func TestLegacyHistoryWritersDoNoReadGeometry(t *testing.T) {
 					s.scheduleHistoryCapture(context.Background(), "pane-1")
 					waitHistoryCapture(t, s)
 				case "completion":
-					if got := s.captureFinishedPane(context.Background(), "pane-1", "claude", "", ""); got != raw {
+					if got := s.captureFinishedPane(context.Background(), "pane-1", "claude", "", "", conversation.ProjectContext{}); got != raw {
 						t.Fatalf("legacy completion=%q", got)
 					}
 				}
@@ -192,7 +193,7 @@ func TestLegacyHistoryLeasePolicyCycleRejectsWithoutReadGeometry(t *testing.T) {
 			request := captureRequest(s, false)
 			before := g.calls()
 			var afterWrites [6]int32
-			result, err := s.executeHistoryRead(context.Background(), request, func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+			result, err := s.executeHistoryRead(context.Background(), request, func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 				assertNoHistoryGeometryCalls(t, g, before)
 				if _, _, err := s.paneSizeM.Acquire(context.Background(), "owner", "pane-1", 60, 20); err != nil {
 					return herdr.PaneRead{}, err
@@ -227,7 +228,7 @@ func TestLegacyHistoryRestoreCrossingRejectsWithoutReadGeometry(t *testing.T) {
 	executeCapture(t, s, capturePage("A", "B", "C"), false)
 	before := g.calls()
 	var afterWrites [6]int32
-	result, err := s.executeHistoryRead(context.Background(), captureRequest(s, false), func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+	result, err := s.executeHistoryRead(context.Background(), captureRequest(s, false), func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 		assertNoHistoryGeometryCalls(t, g, before)
 		if err := s.paneSizeM.Release(context.Background(), "owner", "pane-1", true); err != nil {
 			return herdr.PaneRead{}, err
@@ -256,14 +257,14 @@ func TestLegacyHistoryLocalResizeCrossingRejectsWithoutReadGeometry(t *testing.T
 			pendingDeparture(s, 1)
 			pending := s.historyPending["pane-1"]
 			acknowledgements := s.historyAcknowledgements
-			_, revision := s.paneSizeM.LeaseHistoryState("pane-1", "terminal-1")
+			_, revision := s.paneSizeM.(*panesize.Manager).LeaseHistoryState("pane-1", "terminal-1")
 			before := g.calls()
 			var afterWrites [6]int32
 			request := captureRequest(s, false)
 			if request.Resized || request.Background {
 				t.Fatal("fixture is not an unresized legacy display read")
 			}
-			result, err := s.executeHistoryRead(context.Background(), request, func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+			result, err := s.executeHistoryRead(context.Background(), request, func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 				assertNoHistoryGeometryCalls(t, g, before)
 				if _, _, err := s.paneSizeM.Acquire(context.Background(), client, "pane-1", 50, 20); err != nil {
 					return herdr.PaneRead{}, err
@@ -273,10 +274,10 @@ func TestLegacyHistoryLocalResizeCrossingRejectsWithoutReadGeometry(t *testing.T
 				return herdr.PaneRead{Content: []byte(capturePage("B", "C", "D"))}, nil
 			})
 			assertNoHistoryGeometryCalls(t, g, afterWrites)
-			if _, after := s.paneSizeM.LeaseHistoryState("pane-1", "terminal-1"); after != revision {
+			if _, after := s.paneSizeM.(*panesize.Manager).LeaseHistoryState("pane-1", "terminal-1"); after != revision {
 				t.Fatal("resize changed the lease lifecycle revision")
 			}
-			if s.paneSizeM.HistoryReadUnsafe("pane-1", "terminal-1") {
+			if s.paneSizeM.(*panesize.Manager).HistoryReadUnsafe("pane-1", "terminal-1") {
 				t.Fatal("fixture did not leave settling")
 			}
 			if err != nil || result.Capture.Admitted || s.historyM.Content("pane-1", 0) != baseline {
@@ -315,7 +316,7 @@ func TestLegacyHistoryMetricPolicyCycleRejectsWithoutGeometry(t *testing.T) {
 	s, g, _ := countingGeometryServer(t, false)
 	request := captureRequest(s, false)
 	before := g.calls()
-	result, err := s.executeHistoryRead(context.Background(), request, func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+	result, err := s.executeHistoryRead(context.Background(), request, func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 		agent, _ := s.state.Agent("pane-1")
 		agent.ScrollMaxOffset = 10
 		s.state.CommitInventory([]*coordinator.AgentState{agent}, s.state.RevisionCounter())
@@ -340,7 +341,7 @@ func TestPhysicalGeometrySelectionKeepsShapeAndIdentityEligibility(t *testing.T)
 				request.Agent.TerminalID = ""
 			}
 			before := g.calls()
-			result, err := s.executeHistoryRead(context.Background(), request, func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+			result, err := s.executeHistoryRead(context.Background(), request, func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 				return herdr.PaneRead{Content: []byte(capturePage("A", "B"))}, nil
 			})
 			assertNoHistoryGeometryCalls(t, g, before)
@@ -355,7 +356,7 @@ func TestLegacyHistoryReadErrorStillDoesNoGeometry(t *testing.T) {
 	s, g, _ := countingGeometryServer(t, false)
 	before := g.calls()
 	want := errors.New("content failed")
-	_, err := s.executeHistoryRead(context.Background(), captureRequest(s, false), func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+	_, err := s.executeHistoryRead(context.Background(), captureRequest(s, false), func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 		return herdr.PaneRead{}, want
 	})
 	assertNoHistoryGeometryCalls(t, g, before)
@@ -374,7 +375,7 @@ func TestLegacyHistoryPendingAndPreviewNeedNoGeometry(t *testing.T) {
 	}
 	request := captureRequest(s, false)
 	request.Generation--
-	result, err := s.executeHistoryRead(context.Background(), request, func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+	result, err := s.executeHistoryRead(context.Background(), request, func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 		return herdr.PaneRead{Content: []byte(capturePage("B", "C", "D"))}, nil
 	})
 	assertNoHistoryGeometryCalls(t, g, before)

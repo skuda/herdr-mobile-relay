@@ -12,12 +12,7 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 ENV_FILE="$(relay_env_file "$SCRIPT_DIR")"
 
-if [ -f "$ENV_FILE" ]; then
-    set -a
-    # shellcheck source=/dev/null
-    . "$ENV_FILE"
-    set +a
-fi
+load_relay_env "$ENV_FILE"
 RELAY_UPDATER_TOKEN_FILE=${HERDR_GITHUB_TOKEN_FILE:-$RELAY_UPDATER_TOKEN_FILE}
 unset GH_TOKEN GITHUB_TOKEN HERDR_GITHUB_TOKEN_FILE
 
@@ -30,10 +25,10 @@ for agent_bin in "$HOME"/.[!.]*/bin; do
 done
 export PATH
 export HERDR_RELAY_HOST="${HERDR_RELAY_HOST:-127.0.0.1}"
-export HERDR_RELAY_PORT="${HERDR_RELAY_PORT:-8375}"
+export HERDR_RELAY_PORT="${HERDR_RELAY_PORT:-$RELAY_DEFAULT_PORT}"
 
 CLOUDFLARED_BIN="${CLOUDFLARED_BIN:-$(command -v cloudflared || true)}"
-CLOUDFLARED_CONFIG="${CLOUDFLARED_CONFIG:-$HOME/.cloudflared/config-herdr-mobile-relay.yml}"
+CLOUDFLARED_CONFIG="${CLOUDFLARED_CONFIG:-$RELAY_CLOUDFLARED_CONFIG}"
 
 RELAY_BIN="$(relay_binary)"
 
@@ -58,31 +53,17 @@ TUNNEL_PID=""
 cleanup() {
     if [ -n "$TUNNEL_PID" ] && kill -0 "$TUNNEL_PID" 2>/dev/null; then
         kill "$TUNNEL_PID" 2>/dev/null || true
-        stop_child "$TUNNEL_PID"
+        wait_for_exit "$TUNNEL_PID" 5
     fi
     if [ -n "$RELAY_PID" ] && kill -0 "$RELAY_PID" 2>/dev/null; then
         kill "$RELAY_PID" 2>/dev/null || true
-        stop_child "$RELAY_PID"
+        wait_for_exit "$RELAY_PID" 5
     fi
 }
 trap cleanup EXIT INT TERM
 
-stop_child() {
-    local pid="$1"
-    local attempt
-    for attempt in 1 2 3 4 5; do
-        if ! kill -0 "$pid" 2>/dev/null; then
-            wait "$pid" 2>/dev/null || true
-            return
-        fi
-        sleep 1
-    done
-    kill -KILL "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
-}
-
 echo "Starting herdr relay on $HERDR_RELAY_HOST:$HERDR_RELAY_PORT"
-HERDR_GITHUB_TOKEN_FILE="$RELAY_UPDATER_TOKEN_FILE" "$RELAY_BIN" serve &
+HERDR_RELAY_INSTALLED_SERVICE=1 HERDR_GITHUB_TOKEN_FILE="$RELAY_UPDATER_TOKEN_FILE" "$RELAY_BIN" serve &
 RELAY_PID=$!
 
 if [ -z "${HERDR_TAILSCALE_PORT:-}" ]; then

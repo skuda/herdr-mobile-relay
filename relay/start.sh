@@ -19,6 +19,7 @@ export PATH="/opt/homebrew/bin:/usr/local/bin:/home/linuxbrew/.linuxbrew/bin:$HO
 # shellcheck source=common.sh
 . "$SCRIPT_DIR/common.sh"
 
+require_backend_release || exit 1
 ENV_FILE="$(relay_env_file "$SCRIPT_DIR")"
 refuse_if_tailscale_selected "$ENV_FILE" || exit 1
 export HERDR_RELAY_ENV="$ENV_FILE"
@@ -50,27 +51,12 @@ load_relay_env "$ENV_FILE"
 RELAY_UPDATER_TOKEN_FILE=${HERDR_GITHUB_TOKEN_FILE:-$RELAY_UPDATER_TOKEN_FILE}
 unset GH_TOKEN GITHUB_TOKEN HERDR_GITHUB_TOKEN_FILE
 
-wait_for_exit() {
-    local pid="$1"
-    local attempts="$2"
-    local attempt
-    for ((attempt = 0; attempt < attempts; attempt++)); do
-        if ! kill -0 "$pid" 2>/dev/null; then
-            wait "$pid" 2>/dev/null || true
-            return 0
-        fi
-        sleep 1
-    done
-    kill -KILL "$pid" 2>/dev/null || true
-    wait "$pid" 2>/dev/null || true
-}
-
 RELAY_BIN="$(relay_binary)"
-if ! command -v herdr >/dev/null 2>&1 && [ -z "${HERDR_BIN:-}" ]; then
+if [ "$HERDR_RELAY_BACKEND" = herdr ] && ! command -v herdr >/dev/null 2>&1 && [ -z "${HERDR_BIN:-}" ]; then
     echo "✗ herdr is required. Install Herdr, then run Quick Start again."
     exit 1
 fi
-PORT="${HERDR_RELAY_PORT:-8375}"
+PORT="${HERDR_RELAY_PORT:-$RELAY_DEFAULT_PORT}"
 HOST="${HERDR_RELAY_HOST:-127.0.0.1}"
 GATEWAY_URL="$(gateway_url "$ENV_FILE")"
 TUNNEL_TARGET_HOST="$HOST"
@@ -83,8 +69,8 @@ fi
 # Each tunnel launch starts with an empty device list and re-arms the one-use
 # bootstrap invitation so the printed setup link pairs the phone again. A
 # gateway and Tailscale keep stable identities, so their pairings survive a restart.
-if [ -z "$GATEWAY_URL" ] && [ "${HERDR_DEV_TRANSPORT:-}" != tailscale ] &&
-    [ -z "${HERDR_TAILSCALE_PORT:-}" ]; then
+if [ "${HERDR_DEV_TRANSPORT:-}" != tailscale ] &&
+    [ "$(relay_transport "$ENV_FILE")" = cloudflare ]; then
     export HERDR_RELAY_REARM_BOOTSTRAP=1
 fi
 
@@ -108,10 +94,12 @@ if [ "${HERDR_DEV_TUNNEL:-}" != 1 ] && installed_relay_service_active; then
     fi
     echo "✓ Background relay ready: $HEALTH"
     echo ""
-    exec "$SCRIPT_DIR/setup-link.sh"
+    "$SCRIPT_DIR/setup-link.sh"
+    install_setup_agent_hooks
+    exit 0
 fi
 
-if [ -n "${HERDR_TAILSCALE_PORT:-}" ]; then
+if [ "$(relay_transport "$ENV_FILE")" = tailscale ]; then
     echo "✗ Always on Tailscale needs its background service. Run Always on Tailscale setup from the menu." >&2
     exit 1
 fi
@@ -140,20 +128,7 @@ if [ -n "$GATEWAY_URL" ]; then
     fi
     echo " ✓"
 
-    HOST_LABEL="$(host_label)"
-    SETUP_FRAGMENT="$(build_transport_setup_fragment "$HERDR_RELAY_TOKEN" "$HOST_LABEL")"
-    PHONE_APP_BASE="$(gateway_phone_app_base_url "$ENV_FILE")"
-    record_phone_app_origin "$PHONE_APP_BASE" "$ENV_FILE"
-    PHONE_URL="$PHONE_APP_BASE/#$SETUP_FRAGMENT"
-
-    ARMED=0
-    arm_setup_link "$ENV_FILE" || ARMED=$?
-    echo ""
-    echo "✓ Relay ready!"
-    echo ""
-    print_phone_setup "$PHONE_URL"
-    echo ""
-    print_setup_link_arming "$ARMED"
+    print_pairing "$ENV_FILE" "" "" gateway $'\n✓ Relay ready!'
     echo "  No Cloudflare account, domain, or cloudflared install is involved."
     echo "  The gateway only copies encrypted frames it cannot read, and the phone"
     echo "  upgrades to a direct connection whenever the network allows it."
@@ -178,29 +153,8 @@ elif [ "${HERDR_DEV_TRANSPORT:-}" = tailscale ]; then
     fi
     TAILSCALE_ACTIVE=1
 
-    HOST_LABEL="$(host_label)"
     RELAY_URL="wss://${URL#https://}"
-    SETUP_FRAGMENT="$(build_setup_fragment "$HERDR_RELAY_TOKEN" "$HOST_LABEL" "$RELAY_URL")"
-    PHONE_APP_BASE="$(choose_phone_app_base_url "$URL" "$ENV_FILE")"
-    if [ "$PHONE_APP_BASE" != "$URL" ]; then
-        record_phone_app_origin "$PHONE_APP_BASE" "$ENV_FILE"
-    fi
-    PHONE_URL="$PHONE_APP_BASE/#$SETUP_FRAGMENT"
-    DIRECT_URL="$URL/#$SETUP_FRAGMENT"
-
-    ARMED=0
-    arm_setup_link "$ENV_FILE" || ARMED=$?
-    echo ""
-    echo "✓ Relay ready!"
-    echo ""
-    print_phone_setup "$PHONE_URL"
-    if [ "$PHONE_URL" != "$DIRECT_URL" ]; then
-        echo ""
-        echo "  Direct browser fallback:"
-        print_phone_setup_url "$DIRECT_URL"
-    fi
-    echo ""
-    print_setup_link_arming "$ARMED"
+    print_pairing "$ENV_FILE" "$RELAY_URL" "$URL" stable $'\n✓ Relay ready!' 0
     echo "  The phone app and relay are both served through Tailscale."
     echo "  Keep this terminal open; press Ctrl-C to stop the dev tunnel."
     echo ""
@@ -253,9 +207,7 @@ elif command -v cloudflared >/dev/null 2>&1; then
     DNS_READY=""
     DNS_DEADLINE=$((SECONDS + 45))
     while [ "$SECONDS" -lt "$DNS_DEADLINE" ]; do
-        if curl -fsS --max-time 5 -H 'accept: application/dns-json' \
-                "https://cloudflare-dns.com/dns-query?name=$TUNNEL_HOST&type=A" 2>/dev/null \
-                | grep -q '"Answer"'; then
+        if dns_has_record "$TUNNEL_HOST" A; then
             DNS_READY=1
             break
         fi
@@ -270,29 +222,8 @@ elif command -v cloudflared >/dev/null 2>&1; then
         echo "  does not open on your phone, wait a minute and scan again."
     fi
 
-    HOST_LABEL="$(host_label)"
-    RELAY_URL="wss://${URL#https://}"
-    SETUP_FRAGMENT="$(build_setup_fragment "$HERDR_RELAY_TOKEN" "$HOST_LABEL" "$RELAY_URL")"
-    PHONE_APP_BASE="$(choose_phone_app_base_url "$URL" "$ENV_FILE" temporary)"
-    if [ "$PHONE_APP_BASE" != "$URL" ]; then
-        record_phone_app_origin "$PHONE_APP_BASE" "$ENV_FILE"
-    fi
-    PHONE_URL="$PHONE_APP_BASE/#$SETUP_FRAGMENT"
-    DIRECT_URL="$URL/#$SETUP_FRAGMENT"
-
-    ARMED=0
-    arm_setup_link "$ENV_FILE" || ARMED=$?
-    echo ""
-    echo "✓ Relay ready!"
-    echo ""
-    print_phone_setup "$PHONE_URL"
-    if [ "$PHONE_URL" != "$DIRECT_URL" ]; then
-        echo ""
-        echo "  Direct browser fallback:"
-        print_phone_setup_url "$DIRECT_URL"
-    fi
-    echo ""
-    print_setup_link_arming "$ARMED"
+    print_pairing "$ENV_FILE" "wss://${URL#https://}" "$URL" temporary $'\n✓ Relay ready!' 0
+    install_setup_agent_hooks
     echo "  The phone app and relay are both served by this tunnel."
     echo "  The link configures this relay automatically and removes the token from the address bar."
     echo "  Keep this terminal open; press Ctrl-C here to stop the quick start."

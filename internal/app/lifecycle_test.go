@@ -145,7 +145,7 @@ func TestShutdownLateEligibleCaptureCannotAdmit(t *testing.T) {
 	var outcome historyCaptureOutcome
 	s.historyTasks.Start(func(context.Context) {
 		outcome.result, outcome.err = s.executeHistoryRead(context.Background(), captureRequest(s, false),
-			func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+			func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 				return herdr.PaneRead{Content: []byte(capturePage("B", "C", "D"))}, nil
 			})
 	})

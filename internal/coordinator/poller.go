@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/0cv/herdr-mobile-relay/internal/backend"
 	"github.com/0cv/herdr-mobile-relay/internal/herdr"
 )
 
@@ -21,16 +22,23 @@ const (
 	maxImmediateTopologyPolls = 3
 )
 
+type topologyReader interface {
+	ReadTopology(context.Context) (herdr.TopologySnapshot, error)
+}
+
 type Poller struct {
-	client             *herdr.Client
+	client             backend.Backend
 	state              *State
 	logger             *slog.Logger
 	interval           time.Duration
 	wakeup             chan struct{}
 	eventReconnectWait func(context.Context) bool
 	onInventoryChange  func() error
+	onReconcile        func(bool)
+	onTopologyCommit   func()
 	enrich             func(context.Context, []*AgentState)
 	hostname           string
+	eventStatuses      bool
 	topologyRetries    int
 	// Owned by the polling goroutine; event commits must not reset it.
 	pollRetryFailures   int
@@ -39,19 +47,21 @@ type Poller struct {
 	broadcastMu         sync.Mutex
 }
 
-func NewPoller(client *herdr.Client, state *State, interval time.Duration, logger *slog.Logger) *Poller {
+func NewPoller(client backend.Backend, state *State, interval time.Duration, logger *slog.Logger) *Poller {
 	hostname, _ := os.Hostname()
 	if idx := strings.Index(hostname, "."); idx > 0 {
 		hostname = hostname[:idx]
 	}
 	return &Poller{
-		client:             client,
-		state:              state,
-		interval:           interval,
-		wakeup:             make(chan struct{}, 1),
-		eventReconnectWait: waitForEventReconnect,
-		logger:             logger,
-		hostname:           hostname,
+		client:   client,
+		state:    state,
+		interval: interval,
+		wakeup:   make(chan struct{}, 1),
+		eventReconnectWait: func(ctx context.Context) bool {
+			return contextDelay(ctx, idlePollInterval) == nil
+		},
+		logger:   logger,
+		hostname: hostname,
 	}
 }
 
@@ -60,6 +70,25 @@ func NewPoller(client *herdr.Client, state *State, interval time.Duration, logge
 // after the operation that caused the signal has completed.
 func (p *Poller) SetOnInventoryChange(fn func() error) {
 	p.onInventoryChange = fn
+}
+
+func (p *Poller) SetPostCommit(onReconcile func(bool), onTopology func()) {
+	p.onReconcile = onReconcile
+	p.onTopologyCommit = onTopology
+}
+
+func (p *Poller) SetHostname(hostname string) {
+	p.hostname = hostname
+}
+
+// SetEventStatuses lets event reads change agent statuses, for a backend whose
+// event stream is its only quick source of status changes.
+func (p *Poller) SetEventStatuses(enabled bool) {
+	p.eventStatuses = enabled
+}
+
+func (p *Poller) EventStatuses() bool {
+	return p.eventStatuses
 }
 
 func (p *Poller) SetEnrich(fn func(context.Context, []*AgentState)) {
@@ -102,7 +131,7 @@ func (p *Poller) Run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-p.wakeup:
-			stopPollTimer(timer)
+			timer.Stop()
 			if ctx.Err() != nil {
 				return
 			}
@@ -110,7 +139,7 @@ func (p *Poller) Run(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			resetPollTimer(timer, p.nextPollInterval())
+			timer.Reset(p.nextPollInterval())
 		case <-timer.C:
 			if ctx.Err() != nil {
 				return
@@ -119,7 +148,7 @@ func (p *Poller) Run(ctx context.Context) {
 			if ctx.Err() != nil {
 				return
 			}
-			resetPollTimer(timer, p.nextPollInterval())
+			timer.Reset(p.nextPollInterval())
 		}
 	}
 }
@@ -130,60 +159,59 @@ func (p *Poller) poll(ctx context.Context) {
 	}
 	token := p.state.BeginPoll()
 
-	inv, err := p.client.GetInventory(ctx)
-	if err != nil {
-		if ctx.Err() != nil {
+	var topology herdr.TopologySnapshot
+	var agentPanes []herdr.Pane
+	if reader, ok := p.client.(topologyReader); ok {
+		snapshot, err := reader.ReadTopology(ctx)
+		if err != nil {
+			p.pollFailed(ctx, "inventory poll failed", err)
 			return
 		}
-		p.recordPollFailure()
-		p.state.MarkInventoryFailure(err)
-		p.notifyInventoryChange()
-		p.logger.Warn("inventory poll failed", "error", err)
-		return
-	}
-
-	workspaces, err := p.client.WorkspaceList(ctx)
-	if err != nil {
-		if ctx.Err() != nil {
+		p.resetPollFailures()
+		topology = snapshot
+		agentPanes = herdr.AgentPanes(topology.Panes)
+	} else {
+		inv, err := p.client.GetInventory(ctx)
+		if err != nil {
+			p.pollFailed(ctx, "inventory poll failed", err)
 			return
 		}
-		p.recordPollFailure()
-		p.state.MarkInventoryFailure(err)
-		p.notifyInventoryChange()
-		p.logger.Warn("workspace inventory poll failed", "error", err)
-		return
-	}
-	p.resetPollFailures()
-
-	tabs, tabErr := p.client.TabList(ctx)
-	if tabErr != nil {
-		tabs = nil
-	}
-	topologyPanes, paneErr := p.client.PaneList(ctx)
-	if paneErr != nil {
-		topologyPanes = inv.Panes
-	}
-	paneByID := make(map[string]herdr.Pane, len(topologyPanes))
-	if paneErr == nil {
-		for _, pane := range topologyPanes {
-			paneByID[pane.ID] = pane
+		workspaces, err := p.client.WorkspaceList(ctx)
+		if err != nil {
+			p.pollFailed(ctx, "workspace inventory poll failed", err)
+			return
 		}
-	}
-	for index := range inv.Panes {
-		pane := &inv.Panes[index]
-		pane.Scroll = nil
-		if current, ok := paneByID[pane.ID]; ok && sameScrollTerminal(pane.ID, pane.TerminalID, current.TerminalID) {
-			pane.Scroll = current.Scroll
+		p.resetPollFailures()
+		topology.Workspaces = workspaces
+		if tabs, err := p.client.TabList(ctx); err == nil {
+			topology.Tabs = tabs
 		}
+		topology.Panes, err = p.client.PaneList(ctx)
+		paneByID := make(map[string]herdr.Pane, len(topology.Panes))
+		if err != nil {
+			topology.Panes = inv.Panes
+		} else {
+			for _, pane := range topology.Panes {
+				paneByID[pane.ID] = pane
+			}
+		}
+		for index := range inv.Panes {
+			pane := &inv.Panes[index]
+			pane.Scroll = nil
+			if current, ok := paneByID[pane.ID]; ok && sameScrollTerminal(pane.ID, pane.TerminalID, current.TerminalID) {
+				pane.Scroll = current.Scroll
+			}
+		}
+		agentPanes = inv.Panes
 	}
-	hydrateWorkspaceCwds(workspaces, tabs, topologyPanes)
-	agents := p.agentsFromTopology(inv.Panes, tabs)
+	hydrateWorkspaceCwds(topology.Workspaces, topology.Tabs, topology.Panes)
+	agents := p.agentsFromTopology(agentPanes, topology.Tabs)
 
 	if p.enrich != nil {
 		p.enrich(ctx, agents)
 	}
 
-	_, committed := p.state.CommitPoll(agents, workspaces, token)
+	_, committed := p.state.CommitPoll(agents, topology.Workspaces, token)
 	if !committed {
 		p.logger.Debug("discarded topology-stale inventory sample")
 		p.handleTopologyStale()
@@ -191,8 +219,24 @@ func (p *Poller) poll(ctx context.Context) {
 		return
 	}
 	p.topologyRetries = 0
+	if p.onReconcile != nil {
+		p.onReconcile(true)
+	}
 	p.notifyInventoryChange()
 	p.logger.Debug("inventory committed", "agents", len(agents), "topology", p.state.TopologyGeneration())
+}
+
+func (p *Poller) pollFailed(ctx context.Context, message string, err error) {
+	if ctx.Err() != nil {
+		return
+	}
+	p.recordPollFailure()
+	p.state.MarkInventoryFailure(err)
+	if p.onReconcile != nil {
+		p.onReconcile(false)
+	}
+	p.notifyInventoryChange()
+	p.logger.Warn(message, "error", err)
 }
 
 func (p *Poller) agentsFromTopology(panes []herdr.Pane, tabs []herdr.Tab) []*AgentState {
@@ -244,9 +288,11 @@ func (p *Poller) agentsFromTopology(panes []herdr.Pane, tabs []herdr.Tab) []*Age
 			Cwd:                pane.Cwd,
 			Project:            project,
 			Host:               p.hostname,
-			Session:            pane.Session,
-			SessionKind:        pane.SessionRaw.Kind,
+			Session:            pane.Session.Value,
+			SessionKind:        pane.Session.Kind,
 			ActivitySeq:        pane.StateChangeSeq,
+			terminalTurn:       pane.TerminalTurn,
+			desktopSeen:        pane.DesktopSeen,
 			PaneRevision:       pane.Revision,
 			ScrollMaxOffset:    scrollMaxOffset,
 			ScrollMetricsKnown: scrollKnown,
@@ -284,17 +330,14 @@ func shorterPath(current, candidate string) string {
 	return candidate
 }
 
-func (p *Poller) RunEvents(ctx context.Context, events *herdr.EventClient) {
-	if events == nil {
-		return
-	}
+func (p *Poller) RunEvents(ctx context.Context) {
 	defer p.eventsActive.Store(false)
 	for {
 		if ctx.Err() != nil {
 			return
 		}
 		baseRevision := p.state.RevisionCounter()
-		stream, snapshot, buffered, err := events.Bootstrap(ctx)
+		snapshot, stream, err := p.client.Events(ctx)
 		if err != nil {
 			if ctx.Err() != nil {
 				return
@@ -309,30 +352,18 @@ func (p *Poller) RunEvents(ctx context.Context, events *herdr.EventClient) {
 			continue
 		}
 		p.eventsActive.Store(true)
-
-		cache := herdr.NewSessionCache(snapshot)
-		p.commitEventTopology(ctx, cache.Snapshot(), baseRevision)
-		reconnect := false
-		for _, event := range buffered {
-			if !p.applyTopologyEvent(ctx, cache, event) {
-				reconnect = true
-				break
-			}
-		}
-		for !reconnect {
-			event, err := stream.Next(ctx)
+		p.commitEventTopology(ctx, snapshot, baseRevision)
+		for {
+			snapshot, err := stream.Next(ctx)
 			if err != nil {
 				if ctx.Err() != nil {
 					_ = stream.Close()
 					return
 				}
 				p.logger.Warn("Herdr events stream dropped", "error", err)
-				reconnect = true
 				break
 			}
-			if !p.applyTopologyEvent(ctx, cache, event) {
-				reconnect = true
-			}
+			p.commitEventTopology(ctx, snapshot, p.state.RevisionCounter())
 		}
 		p.eventsActive.Store(false)
 		_ = stream.Close()
@@ -340,19 +371,6 @@ func (p *Poller) RunEvents(ctx context.Context, events *herdr.EventClient) {
 			return
 		}
 	}
-}
-
-func (p *Poller) applyTopologyEvent(ctx context.Context, cache *herdr.SessionCache, event herdr.Event) bool {
-	changed, err := cache.Apply(event)
-	if err != nil {
-		p.logger.Warn("Herdr topology event decode failed", "event", event.Event, "error", err)
-		return false
-	}
-	if !changed {
-		return true
-	}
-	p.commitEventTopology(ctx, cache.Snapshot(), p.state.RevisionCounter())
-	return true
 }
 
 func (p *Poller) commitEventTopology(ctx context.Context, topology herdr.TopologySnapshot, baseRevision int64) {
@@ -378,23 +396,19 @@ func (p *Poller) commitEventTopology(ctx context.Context, topology herdr.Topolog
 	// public poll-health counter, but must not erase a reconciliation retry
 	// streak while required polling fetches are failing.
 	p.consecutiveFailures.Store(0)
-	p.state.CommitTopology(agents, topology.Workspaces, baseRevision)
+	if p.eventStatuses {
+		p.state.CommitEventInventory(agents, topology.Workspaces, baseRevision)
+	} else {
+		p.state.CommitTopology(agents, topology.Workspaces, baseRevision)
+	}
+	if p.onTopologyCommit != nil {
+		p.onTopologyCommit()
+	}
 	p.notifyInventoryChange()
 	p.logger.Debug("event inventory committed", "agents", len(agents), "workspaces", len(topology.Workspaces), "topology", p.state.TopologyGeneration())
 }
 
-func waitForEventReconnect(ctx context.Context) bool {
-	timer := time.NewTimer(idlePollInterval)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		return false
-	case <-timer.C:
-		return true
-	}
-}
-
-func (p *Poller) handleTopologyStale(_ ...map[string]any) {
+func (p *Poller) handleTopologyStale() {
 	p.topologyRetries++
 	if p.topologyRetries <= maxImmediateTopologyPolls {
 		p.Wake()
@@ -428,20 +442,6 @@ func (p *Poller) recordPollFailure() {
 func (p *Poller) resetPollFailures() {
 	p.pollRetryFailures = 0
 	p.consecutiveFailures.Store(0)
-}
-
-func stopPollTimer(timer *time.Timer) {
-	if !timer.Stop() {
-		select {
-		case <-timer.C:
-		default:
-		}
-	}
-}
-
-func resetPollTimer(timer *time.Timer, delay time.Duration) {
-	stopPollTimer(timer)
-	timer.Reset(delay)
 }
 
 // currentInterval keeps the reconcile poll slow while the event stream is

@@ -56,7 +56,7 @@ func (s *Server) captureHistoryTick(now time.Time) {
 	s.syncHistoryPanes()
 	candidates := make(map[string]bool)
 	for _, agent := range agents {
-		if isClaudeLike(agent.Agent) && coordinator.IsAttentionStatus(agent.Status) {
+		if historyCaptureEligible(agent) {
 			candidates[agent.PaneID] = true
 		}
 	}
@@ -101,8 +101,9 @@ func (s *Server) acknowledgeHistoryLocked(token historyReadToken) {
 
 func (s *Server) historyCaptureDeferred(paneID string) bool {
 	agent, ok := s.state.Agent(paneID)
-	if !ok || s.paneSizeM == nil || !s.paneSizeM.Available() || agent.TerminalID == "" {
+	sizer := s.historySizer()
+	if !ok || sizer == nil || !s.paneSizeM.Available() || agent.TerminalID == "" {
 		return false
 	}
-	return s.paneSizeM.HistoryReadUnsafe(paneID, agent.TerminalID)
+	return sizer.HistoryReadUnsafe(paneID, agent.TerminalID)
 }

@@ -17,10 +17,13 @@ import (
 	"github.com/0cv/herdr-mobile-relay/internal/transport"
 )
 
-const conversationFeedBytes = 2 * 1024 * 1024
+const (
+	conversationFeedBytes           = 2 * 1024 * 1024
+	conversationSubscriptionReserve = len(`"subscription_id":"",`) + 26
+)
 
 func supportsConversationActivity(agent string) bool {
-	return conversation.RecordedSupported(agent)
+	return conversation.Supported(agent)
 }
 
 type conversationBatch struct {
@@ -34,6 +37,12 @@ type conversationBatch struct {
 	Capabilities   *conversation.SourceCapabilities `json:"capabilities"`
 	recordedEdits  map[string]bool
 }
+
+func (batch conversationBatch) withEditDiffs(agent string) conversationBatch {
+	conversation.AddEditDiffs(agent, batch, conversationFeedBytes, &batch.Entries)
+	return batch
+}
+
 type conversationFeed struct {
 	mu            sync.Mutex
 	ctx           context.Context
@@ -65,16 +74,7 @@ func (s *Server) conversationCurrent(feed *conversationFeed) bool {
 	return ok && s.kimiSelectionCurrent(feed.ctx, feed.agent) && validateExactPaneTarget(s.state, protocol.Inbound{PaneID: feed.target.PaneID, Target: &feed.target}, true) == nil && sameConversationTuple(feed.agent, current)
 }
 func (s *Server) activityIdentity(ctx context.Context, target protocol.TargetRef) (pibridge.Identity, error) {
-	instance, err := pibridge.Instance(s.cfg.SocketPath)
-	if err != nil {
-		return pibridge.Identity{}, err
-	}
-	info, err := s.herdrC.PaneProcessInfoFresh(ctx, target.PaneID)
-	if err != nil {
-		return pibridge.Identity{}, err
-	}
-	pid, err := foregroundRoot(info, target.PaneID)
-	return pibridge.Identity{Instance: instance, Pane: target.PaneID, Session: target.AgentSessionID, PID: pid}, err
+	return runtimePiPromptIdentity(ctx, s.herdrC, s.cfg.SocketPath, target.PaneID, target.AgentSessionID)
 }
 func (s *Server) acquireConversationFeed(client *transport.ClientConn, inbound protocol.Inbound, agent *coordinator.AgentState) (*conversationFeed, error) {
 	if inbound.Target == nil || validateExactPaneTarget(s.state, inbound, true) != nil {
@@ -93,13 +93,7 @@ func (s *Server) acquireConversationFeed(client *transport.ClientConn, inbound p
 	}
 	if old := s.conversationClients[client.ID()]; old != nil && (old != s.conversationFeeds[key] || inbound.Cursor == "") {
 		old.mu.Lock()
-		delete(old.clients, client.ID())
-		delete(old.subscriptions, client.ID())
-		delete(old.loaded, client.ID())
-		if pending := old.waiting[client.ID()]; pending != nil {
-			close(pending)
-			delete(old.waiting, client.ID())
-		}
+		old.removeClientLocked(client.ID())
 		empty := len(old.clients) == 0
 		old.mu.Unlock()
 		if old != s.conversationFeeds[key] && empty {
@@ -151,17 +145,20 @@ func (s *Server) stopConversationFeed(clientID, subscription string) {
 		return
 	}
 	delete(s.conversationClients, clientID)
+	feed.removeClientLocked(clientID)
+	empty := len(feed.clients) == 0
+	feed.mu.Unlock()
+	if empty {
+		feed.cancel()
+	}
+}
+func (feed *conversationFeed) removeClientLocked(clientID string) {
 	delete(feed.clients, clientID)
 	delete(feed.subscriptions, clientID)
 	delete(feed.loaded, clientID)
 	if pending := feed.waiting[clientID]; pending != nil {
 		close(pending)
 		delete(feed.waiting, clientID)
-	}
-	empty := len(feed.clients) == 0
-	feed.mu.Unlock()
-	if empty {
-		feed.cancel()
 	}
 }
 func (feed *conversationFeed) publish(batch conversationBatch) {
@@ -181,7 +178,7 @@ func (feed *conversationFeed) publish(batch conversationBatch) {
 	feed.sequence = batch.Sequence
 	feed.capabilities = batch.Capabilities
 	encoded, _ := json.Marshal(batch)
-	if len(encoded) > conversationFeedBytes {
+	if len(encoded) > conversationFeedBytes-conversationSubscriptionReserve {
 		batch.Kind = "reset"
 		batch.Entries = nil
 		batch.Remove = nil
@@ -221,9 +218,7 @@ func (s *Server) runConversationFeed(feed *conversationFeed) {
 				feed.mu.Lock()
 				for id, seen := range feed.clients {
 					if time.Since(seen) > 30*time.Second {
-						delete(feed.clients, id)
-						delete(feed.subscriptions, id)
-						delete(feed.loaded, id)
+						feed.removeClientLocked(id)
 					}
 				}
 				empty := len(feed.clients) == 0
@@ -298,51 +293,89 @@ func (s *Server) runRecordedConversationFeed(feed *conversationFeed) {
 	}
 	capabilities := &conversation.SourceCapabilities{Source: "recorded_history", ActiveBranch: conversation.IsKimi(feed.agent.Agent)}
 	var previous conversation.BrowsePage
+	s.pollRecordedConversation(feed, func() bool { return false }, func(first bool) (conversationBatch, bool, bool, bool) {
+		page, err := s.conversationB.ReadPage(feed.ctx, conversation.BrowseRequest{Scope: conversationScope(feed.agent), Limit: 200})
+		if err != nil {
+			return conversationBatch{}, false, false, false
+		}
+		kind := "batch"
+		changed := recordedEntriesChanged(previous, page)
+		if !first && recordedPageNeedsReset(previous, page, changed) {
+			kind = "reset"
+			changed = nil
+		}
+		publish := first || kind == "reset" || len(changed) > 0
+		previous = page
+		return conversationBatch{Kind: kind, SourceRevision: page.SourceRevision, Entries: changed, Remove: []string{}, State: "recorded", Capabilities: capabilities}, publish, page.State == conversation.BrowseReady, true
+	})
+}
+func recordedEntriesChanged(previous, page conversation.BrowsePage) []conversation.Entry {
+	changed := []conversation.Entry{}
+	old := make(map[string]string, len(previous.Entries))
+	for _, entry := range previous.Entries {
+		raw, _ := json.Marshal(entry)
+		old[entry.ID] = string(raw)
+	}
+	for _, entry := range page.Entries {
+		raw, _ := json.Marshal(entry)
+		if prior, ok := old[entry.ID]; !ok || prior != string(raw) {
+			changed = append(changed, entry)
+		}
+	}
+	return changed
+}
+func recordedPageNeedsReset(previous, page conversation.BrowsePage, changed []conversation.Entry) bool {
+	if page.SourceRevision != previous.SourceRevision || page.State != previous.State || page.Available != previous.Available {
+		return true
+	}
+	if page.ReasonCode != previous.ReasonCode || page.Reason != previous.Reason || page.Diagnostics != previous.Diagnostics {
+		return true
+	}
+	if page.State != conversation.BrowseReady && (len(changed) > 0 || len(page.Entries) != len(previous.Entries)) {
+		return true
+	}
+	return recordedEntriesReplaced(previous, page) || recordedWindowRemoved(previous, page) || recordedPlanChanged(previous, page)
+}
+func recordedEntriesReplaced(previous, page conversation.BrowsePage) bool {
+	if len(previous.Entries) == 0 || len(page.Entries) == 0 {
+		return false
+	}
+	known := make(map[string]bool, len(previous.Entries))
+	for _, entry := range previous.Entries {
+		known[entry.ID] = true
+	}
+	for _, entry := range page.Entries {
+		if known[entry.ID] {
+			return false
+		}
+	}
+	return true
+}
+func (s *Server) pollRecordedConversation(feed *conversationFeed, needsReset func() bool, read func(first bool) (batch conversationBatch, publish, ready, ok bool)) {
 	var stamp string
 	var retryAt time.Time
+	ready := true
+	first := true
 	ticker := time.NewTicker(250 * time.Millisecond)
 	defer ticker.Stop()
-	first := true
 	for {
 		if !s.conversationCurrent(feed) || feed.ctx.Err() != nil {
 			return
 		}
-		nextStamp, tokenErr := s.conversationM.ChangeToken(feed.ctx, conversationScope(feed.agent))
-		if first || tokenErr != nil || nextStamp != stamp || previous.State != conversation.BrowseReady && !time.Now().Before(retryAt) {
-			page, readErr := s.conversationB.ReadPage(feed.ctx, conversation.BrowseRequest{Scope: conversationScope(feed.agent), Limit: 200})
-			if readErr == nil && s.conversationCurrent(feed) {
-				feed.mu.Lock()
-				seq := feed.sequence + 1
-				feed.mu.Unlock()
-				kind := "batch"
-				changed := []conversation.Entry{}
-				old := make(map[string]string, len(previous.Entries))
-				for _, entry := range previous.Entries {
-					raw, _ := json.Marshal(entry)
-					old[entry.ID] = string(raw)
+		nextStamp, err := s.conversationM.ChangeToken(feed.ctx, conversationScope(feed.agent))
+		if first || needsReset() || err != nil || stamp != nextStamp || !ready && !time.Now().Before(retryAt) {
+			batch, publish, pageReady, ok := read(first)
+			if !s.conversationCurrent(feed) || feed.ctx.Err() != nil {
+				return
+			}
+			if ok {
+				if publish {
+					feed.mu.Lock()
+					batch.Sequence = feed.sequence + 1
+					feed.mu.Unlock()
+					feed.publish(batch)
 				}
-				overlap := false
-				for _, entry := range page.Entries {
-					raw, _ := json.Marshal(entry)
-					if prior, ok := old[entry.ID]; ok {
-						overlap = true
-						if prior != string(raw) {
-							changed = append(changed, entry)
-						}
-					} else {
-						changed = append(changed, entry)
-					}
-				}
-				if !first && ((len(previous.Entries) > 0 && !overlap && len(page.Entries) > 0) || page.SourceRevision != previous.SourceRevision || page.State != previous.State || (page.State != conversation.BrowseReady && (len(changed) > 0 || len(page.Entries) != len(previous.Entries))) || page.Available != previous.Available || page.ReasonCode != previous.ReasonCode || page.Reason != previous.Reason || page.Diagnostics != previous.Diagnostics || recordedWindowRemoved(previous, page) || recordedPlanChanged(previous, page)) {
-					kind = "reset"
-					changed = nil
-				}
-				if first || kind == "reset" || len(changed) > 0 {
-					feed.publish(conversationBatch{Kind: kind, SourceRevision: page.SourceRevision, Sequence: seq, Entries: changed, Remove: []string{}, State: "recorded", Capabilities: capabilities})
-				}
-				previous = page
-				stamp = nextStamp
-				first = false
+				stamp, ready, first = nextStamp, pageReady, false
 				retryAt = time.Now().Add(5 * time.Second)
 			}
 		}
@@ -378,12 +411,14 @@ func (s *Server) conversationFeedPage(client *transport.ClientConn, inbound prot
 	feed.mu.Unlock()
 	if identity != nil {
 		ctx, cancel := context.WithTimeout(client.Context(), 2*time.Second)
-		defer cancel()
-		page, err := pibridge.ActivityPage(ctx, *identity, inbound.Cursor, inbound.Limit)
+		page, err := readPiFeedPage(ctx, *identity, inbound.Cursor, inbound.Limit, subscription)
+		cancel()
 		if err != nil {
 			return conversation.BrowsePage{}, err
 		}
-		current, err := s.activityIdentity(ctx, feed.target)
+		checkCtx, stop := context.WithTimeout(client.Context(), 2*time.Second)
+		defer stop()
+		current, err := s.activityIdentity(checkCtx, feed.target)
 		if err != nil || current != *identity || !s.conversationCurrent(feed) {
 			return conversation.BrowsePage{}, errors.New("conversation process replaced")
 		}
@@ -393,13 +428,15 @@ func (s *Server) conversationFeedPage(client *transport.ClientConn, inbound prot
 		if currentSubscription != subscription {
 			return conversation.BrowsePage{}, errors.New("conversation subscription changed")
 		}
-		page.SubscriptionID = subscription
 		return page, nil
 	}
 	if strings.HasPrefix(inbound.Cursor, "pa:") {
 		return conversation.BrowsePage{}, errors.New("runtime conversation unavailable")
 	}
-	page, err := s.conversationB.ReadPage(client.Context(), conversation.BrowseRequest{Scope: conversationScope(agent), Cursor: inbound.Cursor, Limit: inbound.Limit, Retry: inbound.Retry})
+	page, err := s.conversationB.ReadPage(client.Context(), conversation.BrowseRequest{
+		Scope: conversationScope(agent), Cursor: inbound.Cursor, Limit: inbound.Limit, Retry: inbound.Retry,
+		Observation: &conversation.BrowseObservation{SubscriptionID: subscription, Sequence: seq, Capabilities: capabilities, LiveState: "recorded"},
+	})
 	feed.mu.Lock()
 	currentSubscription := feed.subscriptions[client.ID()]
 	watch := feed.database
@@ -411,30 +448,64 @@ func (s *Server) conversationFeedPage(client *transport.ClientConn, inbound prot
 	if currentSubscription != subscription || !s.conversationCurrent(feed) {
 		return conversation.BrowsePage{}, errors.New("conversation subscription changed")
 	}
-	page.SubscriptionID = subscription
-	page.Sequence = seq
-	page.Capabilities = capabilities
-	page.LiveState = "recorded"
 	return page, err
 }
+
+func readPiFeedPage(ctx context.Context, identity pibridge.Identity, cursor string, limit int, subscription string) (conversation.BrowsePage, error) {
+	read := func(limit int) (conversation.BrowsePage, error) {
+		page, err := pibridge.ActivityPage(ctx, identity, cursor, limit)
+		if err == nil && len(page.Entries) > limit {
+			err = errors.New("activity bridge exceeded requested page size")
+		}
+		page.SubscriptionID = subscription
+		return page, err
+	}
+	page, err := read(max(1, min(200, limit)))
+	if err != nil {
+		return conversation.BrowsePage{}, err
+	}
+	first := page
+	for {
+		if page.FitsReply() {
+			return page, nil
+		}
+		if len(page.Entries) < 2 {
+			break
+		}
+		smaller, err := read(len(page.Entries) / 2)
+		if err != nil {
+			// Issuing a continuation can evict the requested cursor from Pi's cache.
+			page = first
+			break
+		}
+		page = smaller
+	}
+	page = page.BoundActivityPayloads()
+	if !page.FitsReply() {
+		return conversation.BrowsePage{}, errors.New("conversation page exceeds reply limit")
+	}
+	return page, nil
+}
+
 func (s *Server) handleConversationUpdates(client *transport.ClientConn, inbound protocol.Inbound) {
 	action := "get_conversation_updates"
+	reply := s.reply(client, inbound.RequestID, action, inbound.PaneID)
 	s.conversationLiveMu.Lock()
 	feed := s.conversationClients[client.ID()]
 	s.conversationLiveMu.Unlock()
 	if feed == nil || inbound.Target == nil || feed.target != *inbound.Target || !s.conversationCurrent(feed) {
-		s.sendCommandResult(client, inbound.RequestID, action, false, "failed", "Conversation subscription is unavailable", inbound.PaneID, nil)
+		reply.fail("Conversation subscription is unavailable")
 		return
 	}
 	feed.mu.Lock()
 	if inbound.SubscriptionID == "" || feed.subscriptions[client.ID()] != inbound.SubscriptionID {
 		feed.mu.Unlock()
-		s.sendCommandResult(client, inbound.RequestID, action, false, "failed", "Conversation subscription changed", inbound.PaneID, nil)
+		reply.fail("Conversation subscription changed")
 		return
 	}
 	if feed.waiting[client.ID()] != nil {
 		feed.mu.Unlock()
-		s.sendCommandResult(client, inbound.RequestID, action, false, "failed", "Conversation request already pending", inbound.PaneID, nil)
+		reply.fail("Conversation request already pending")
 		return
 	}
 	cancelled := make(chan struct{})
@@ -481,8 +552,8 @@ func (s *Server) handleConversationUpdates(client *transport.ClientConn, inbound
 				continue
 			}
 		}
-		if failed || !s.conversationCurrent(feed) || s.authorizeDeviceAction(client, protocol.ActionMetadata{Operation: action, Class: protocol.ActionReadOnly}, "") != nil {
-			s.sendCommandResult(client, inbound.RequestID, action, false, "failed", "Conversation source disconnected", inbound.PaneID, nil)
+		if failed {
+			reply.fail("Conversation source disconnected")
 			return
 		}
 		if ready {
@@ -496,7 +567,12 @@ func (s *Server) handleConversationUpdates(client *transport.ClientConn, inbound
 				return
 			}
 			batch.SubscriptionID = inbound.SubscriptionID
-			s.sendCommandResult(client, inbound.RequestID, action, true, "completed", "", inbound.PaneID, batch)
+			batch = batch.withEditDiffs(feed.agent.Agent)
+			if !s.conversationCurrent(feed) || s.authorizeDeviceAction(client, protocol.ActionMetadata{Operation: action, Class: protocol.ActionReadOnly}, "") != nil {
+				reply.fail("Conversation source disconnected")
+				return
+			}
+			reply.complete(batch)
 			return
 		}
 	}

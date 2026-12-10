@@ -47,9 +47,9 @@ func captureServer(t *testing.T, leased bool) (*Server, *paneSizeFakes, func(tim
 	return s, f, advance
 }
 
-func captureRequest(s *Server, physical bool) coordinator.PaneReadRequest {
+func captureRequest(s *Server, physical bool) coordinator.PaneCaptureRequest {
 	agent, _ := s.state.Agent("pane-1")
-	return coordinator.PaneReadRequest{PaneID: "pane-1", Agent: agent, Generation: s.state.Generation("pane-1"),
+	return coordinator.PaneCaptureRequest{PaneID: "pane-1", Agent: agent, Generation: s.state.Generation("pane-1"),
 		ContentRevision: s.state.ContentRevision("pane-1"), Physical: physical, Lines: history.PhysicalCaptureLines, Format: "ansi"}
 }
 
@@ -66,7 +66,7 @@ func startHistoryCapture(s *Server, raw string, physical bool) <-chan historyCap
 	done := make(chan historyCaptureOutcome, 1)
 	go func() {
 		result, err := s.executeHistoryRead(context.Background(), captureRequest(s, physical),
-			func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+			func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 				return herdr.PaneRead{Content: []byte(raw)}, nil
 			})
 		done <- historyCaptureOutcome{result, err}
@@ -100,7 +100,7 @@ func awaitHistoryCaptureStart(t *testing.T, entered <-chan struct{}, done <-chan
 func executeCapture(t *testing.T, s *Server, raw string, physical bool) coordinator.PaneReadResult {
 	t.Helper()
 	result, err := s.executeHistoryRead(context.Background(), captureRequest(s, physical),
-		func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+		func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 			return herdr.PaneRead{Content: []byte(raw)}, nil
 		})
 	if err != nil {
@@ -171,8 +171,8 @@ func TestPaneWideLeasedNoScrollbackWritersUseRecentANSI(t *testing.T) {
 	t.Cleanup(func() { _ = s.herdrC.Close() })
 	s.dispatcher = coordinator.NewDispatcher(s.herdrC, s.state, nil, s.logger)
 	for _, reader := range []string{"owner", "non-owner"} {
-		message := map[string]any{"pane_id": "pane-1", "lines": 100, "format": "ansi"}
-		s.applyPaneReadLease(reader, message)
+		message := coordinator.PaneReadRequest{PaneID: "pane-1", Lines: 100, Format: "ansi"}
+		s.applyPaneReadLease(reader, &message)
 		response := s.readPaneResponse(context.Background(), message)
 		if response["error"] != nil {
 			t.Fatalf("reader %s = %+v", reader, response)
@@ -195,7 +195,7 @@ func TestPaneWideLeasedNoScrollbackWritersUseRecentANSI(t *testing.T) {
 		runtime.Gosched()
 	}
 	s.historyTasks.Stop()
-	_ = s.captureFinishedPane(context.Background(), "pane-1", "claude", "", "")
+	_ = s.captureFinishedPane(context.Background(), "pane-1", "claude", "", "", conversation.ProjectContext{})
 	calls, err := os.ReadFile(record)
 	if err != nil {
 		t.Fatal(err)
@@ -228,7 +228,7 @@ func TestTrailingCaptureCoalescesAndCannotClearNewerRequest(t *testing.T) {
 	s, _, _ := captureServer(t, false)
 	pendingDeparture(s, 10)
 	first := *s.historyPending["pane-1"]
-	result, err := s.executeHistoryRead(context.Background(), captureRequest(s, false), func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+	result, err := s.executeHistoryRead(context.Background(), captureRequest(s, false), func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 		pendingDeparture(s, 11)
 		return herdr.PaneRead{Content: []byte(capturePage("A", "B"))}, nil
 	})
@@ -442,7 +442,7 @@ func TestTrailingCaptureBoundsAttemptsAndRequestLifetime(t *testing.T) {
 		pendingDeparture(s, 10)
 		if expire == "attempts" {
 			for range 5 {
-				_, _ = s.executeHistoryRead(context.Background(), captureRequest(s, false), func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+				_, _ = s.executeHistoryRead(context.Background(), captureRequest(s, false), func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 					return herdr.PaneRead{}, errors.New("read failed")
 				})
 			}
@@ -463,7 +463,7 @@ func TestNativeConversationDoesNotSuppressTrailingTerminalCapture(t *testing.T) 
 	writeClaudeTranscriptAnswering(t, filepath.Join(home, ".claude", "projects", "-work-old", sessionID+".jsonl"), "work", "native answer")
 	s.conversationM = conversation.NewReader(home)
 	pendingDeparture(s, 10)
-	if got := s.captureFinishedPane(context.Background(), "pane-1", "claude", "/work/old", sessionID); got != "native answer" {
+	if got := s.captureFinishedPane(context.Background(), "pane-1", "claude", "/work/old", sessionID, conversation.ProjectContext{CWD: "/work/old"}); got != "native answer" {
 		t.Fatalf("native completion=%q", got)
 	}
 	if s.historyPending["pane-1"] == nil {
@@ -488,9 +488,9 @@ func TestSharedReadPendingAcknowledgement(t *testing.T) {
 			t.Cleanup(unblock)
 			s.dispatcher = coordinator.NewDispatcher(nil, s.state, nil, s.logger)
 			var reads atomic.Int32
-			options := coordinator.PaneReadOptions{FollowerJoined: func() { joined <- struct{}{} }, Execute: func(ctx context.Context, request coordinator.PaneReadRequest, _ func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error)) (coordinator.PaneReadResult, error) {
+			options := coordinator.PaneReadOptions{FollowerJoined: func() { joined <- struct{}{} }, Execute: func(ctx context.Context, request coordinator.PaneCaptureRequest, _ func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error)) (coordinator.PaneReadResult, error) {
 				reads.Add(1)
-				return s.executeHistoryRead(ctx, request, func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+				return s.executeHistoryRead(ctx, request, func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 					enteredOnce.Do(func() { close(entered) })
 					<-release
 					if mode == "cancelled" {
@@ -505,7 +505,7 @@ func TestSharedReadPendingAcknowledgement(t *testing.T) {
 			}}
 			results := make(chan coordinator.PaneReadCapture, 3)
 			read := func() {
-				_, capture := s.dispatcher.HandleReadPaneWithOptions(context.Background(), map[string]any{"pane_id": "pane-1", "format": "ansi", "lines": 100}, options)
+				_, capture := s.dispatcher.HandleReadPaneWithOptions(context.Background(), coordinator.PaneReadRequest{PaneID: "pane-1", Format: "ansi", Lines: 100}, options)
 				results <- capture
 			}
 			go read()
@@ -565,7 +565,7 @@ func TestReadBeforeInventoryPreservesCachedHistory(t *testing.T) {
 		t.Fatal(err)
 	}
 	s.dispatcher = coordinator.NewDispatcher(nil, s.state, nil, s.logger)
-	_ = s.readPaneResponse(context.Background(), map[string]any{})
+	_ = s.readPaneResponse(context.Background(), coordinator.PaneReadRequest{})
 	matches, err := filepath.Glob(filepath.Join(s.cfg.CacheDir, "claude-history", "*.json"))
 	if err != nil || len(matches) != 1 {
 		t.Fatalf("pre-inventory read removed persisted history: files=%v error=%v", matches, err)
@@ -661,7 +661,8 @@ func TestHistoryWritersRejectUnsafeIntervals(t *testing.T) {
 					ops := &pausedHistoryResizeOps{TerminalOps: f, entered: make(chan struct{}), release: make(chan struct{})}
 					s.paneSizeM = panesize.NewManagerWith(f, f, ops, s.historyNow, nil)
 					done := make(chan error, 1)
-					go func() { _, _, err := s.paneSizeM.Acquire(context.Background(), "owner", "pane-1", 70, 20); done <- err }()
+					// The new manager's baseline is the 60-column leased size, and a lease never widens past it.
+					go func() { _, _, err := s.paneSizeM.Acquire(context.Background(), "owner", "pane-1", 50, 20); done <- err }()
 					select {
 					case <-ops.entered:
 					case <-time.After(time.Second):
@@ -699,12 +700,12 @@ func TestHistoryWritersRejectUnsafeIntervals(t *testing.T) {
 				})
 				switch writer {
 				case "phone", "non-owner":
-					message := map[string]any{"pane_id": "pane-1", "format": "ansi", "lines": 100}
+					message := coordinator.PaneReadRequest{PaneID: "pane-1", Format: "ansi", Lines: 100}
 					reader := "owner"
 					if writer == "non-owner" {
 						reader = "reader"
 					}
-					s.applyPaneReadLease(reader, message)
+					s.applyPaneReadLease(reader, &message)
 					response := s.readPaneResponse(context.Background(), message)
 					if response["error"] != nil {
 						t.Fatalf("display failed: %+v", response)
@@ -718,7 +719,7 @@ func TestHistoryWritersRejectUnsafeIntervals(t *testing.T) {
 					s.scheduleHistoryCapture(context.Background(), "pane-1")
 					waitHistoryCapture(t, s)
 				case "completion":
-					s.captureFinishedPane(context.Background(), "pane-1", "claude", "", "")
+					s.captureFinishedPane(context.Background(), "pane-1", "claude", "", "", conversation.ProjectContext{})
 				}
 				if releaseResize != nil {
 					releaseResize()
@@ -754,7 +755,7 @@ func TestHistoryWritersSkipAcquireRestoreSettleAndCrossedEpoch(t *testing.T) {
 				f.size.Columns = 0
 				f.mu.Unlock()
 			}
-			_, err := s.executeHistoryRead(context.Background(), request, func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+			_, err := s.executeHistoryRead(context.Background(), request, func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 				if phase == "crossed epoch" {
 					_, _, _ = s.paneSizeM.Acquire(context.Background(), "owner", "pane-1", 70, 20)
 					advance(4 * time.Second)
@@ -773,7 +774,7 @@ func TestHistoryWritersSkipAcquireRestoreSettleAndCrossedEpoch(t *testing.T) {
 
 func TestHistoryReadPolicyChangeMidReadSkipsArchive(t *testing.T) {
 	s, _, _ := captureServer(t, true)
-	result, err := s.executeHistoryRead(context.Background(), captureRequest(s, true), func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+	result, err := s.executeHistoryRead(context.Background(), captureRequest(s, true), func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 		agent, _ := s.state.Agent("pane-1")
 		agent.ScrollMaxOffset = 10
 		s.state.CommitInventory([]*coordinator.AgentState{agent}, s.state.RevisionCounter())
@@ -792,7 +793,7 @@ func TestHistoryReadRejectsScrollMetricCycle(t *testing.T) {
 			s.state.CommitEvent("pane-1", "idle", 1)
 			pending := *s.historyPending["pane-1"]
 			request := captureRequest(s, true)
-			result, err := s.executeHistoryRead(context.Background(), request, func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+			result, err := s.executeHistoryRead(context.Background(), request, func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 				if mode != "stable" {
 					agent, _ := s.state.Agent("pane-1")
 					if mode == "positive" {
@@ -853,7 +854,7 @@ func TestHistoryBookkeepingDoesNotWaitForPublication(t *testing.T) {
 					done <- nil
 					return
 				}
-				result, err := s.executeHistoryRead(context.Background(), captureRequest(s, false), func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+				result, err := s.executeHistoryRead(context.Background(), captureRequest(s, false), func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 					return herdr.PaneRead{Content: []byte("codex raw")}, nil
 				})
 				if err == nil && (result.Response["content"] != "codex raw" || result.Capture.Sequence != 0) {
@@ -968,7 +969,7 @@ func TestSingleFlightOwnerAdmitsOnceForSeveralFollowers(t *testing.T) {
 	}
 	results := make(chan readResult, 6)
 	read := func() {
-		response, capture := s.dispatcher.HandleReadPaneWithOptions(context.Background(), map[string]any{"pane_id": "pane-1", "lines": 1000, "format": "ansi"}, options)
+		response, capture := s.dispatcher.HandleReadPaneWithOptions(context.Background(), coordinator.PaneReadRequest{PaneID: "pane-1", Lines: 1000, Format: "ansi"}, options)
 		results <- readResult{response, capture}
 	}
 	go read()
@@ -1027,7 +1028,7 @@ func TestPaneReadZeroRevisionUsesDistinctUnderlyingSequences(t *testing.T) {
 		}
 	}
 	execute := func() (coordinator.PaneReadResult, error) {
-		return s.executeHistoryRead(context.Background(), captureRequest(s, true), func(ctx context.Context, request coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+		return s.executeHistoryRead(context.Background(), captureRequest(s, true), func(ctx context.Context, request coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 			return s.herdrC.ReadPaneRecent(ctx, request.PaneID, history.PhysicalCaptureLines, "ansi")
 		})
 	}
@@ -1071,14 +1072,14 @@ func TestSingleFlightFollowerCannotRelabelOlderSnapshot(t *testing.T) {
 	}
 	joined := make(chan struct{}, 1)
 	options := coordinator.PaneReadOptions{Physical: true, SourceRevision: revision, FollowerJoined: func() { joined <- struct{}{} },
-		Execute: func(ctx context.Context, request coordinator.PaneReadRequest, _ func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error)) (coordinator.PaneReadResult, error) {
+		Execute: func(ctx context.Context, request coordinator.PaneCaptureRequest, _ func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error)) (coordinator.PaneReadResult, error) {
 			if request.Lines != 1000 {
 				t.Errorf("owner capture count=%d", request.Lines)
 			}
 			if ownerCalls.Add(1) != 1 {
 				return coordinator.PaneReadResult{}, errors.New("follower started an independent read")
 			}
-			result, err := s.executeHistoryRead(ctx, request, func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+			result, err := s.executeHistoryRead(ctx, request, func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 				return herdr.PaneRead{Content: []byte(pageP)}, nil
 			})
 			close(ownerFinished)
@@ -1090,7 +1091,9 @@ func TestSingleFlightFollowerCannotRelabelOlderSnapshot(t *testing.T) {
 		capture  coordinator.PaneReadCapture
 	}
 	ownerDone, followerDone := make(chan callerResult, 1), make(chan callerResult, 1)
-	message := func() map[string]any { return map[string]any{"pane_id": "pane-1", "lines": 1000, "format": "ansi"} }
+	message := func() coordinator.PaneReadRequest {
+		return coordinator.PaneReadRequest{PaneID: "pane-1", Lines: 1000, Format: "ansi"}
+	}
 	go func() {
 		response, capture := s.dispatcher.HandleReadPaneWithOptions(context.Background(), message(), options)
 		ownerDone <- callerResult{response, capture}
@@ -1156,7 +1159,7 @@ func TestNewerArchivedReadRejectsOlderFinishedCompletion(t *testing.T) {
 func TestBackgroundReadRejectsTerminalReplacementAndGenerationChange(t *testing.T) {
 	for _, replacement := range []bool{false, true} {
 		s, _, _ := captureServer(t, true)
-		result, err := s.executeHistoryRead(context.Background(), captureRequest(s, true), func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+		result, err := s.executeHistoryRead(context.Background(), captureRequest(s, true), func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 			agent, _ := s.state.Agent("pane-1")
 			if replacement {
 				agent.TerminalID = "replacement"
@@ -1183,7 +1186,7 @@ func TestLegacyReadSizingUnchanged(t *testing.T) {
 	s.herdrC = herdr.NewClient(bin, filepath.Join(root, "missing.sock"))
 	t.Cleanup(func() { _ = s.herdrC.Close() })
 	s.dispatcher = coordinator.NewDispatcher(s.herdrC, s.state, nil, s.logger)
-	response := s.readPaneResponse(context.Background(), map[string]any{"pane_id": "pane-1", "lines": 100, "format": "ansi"})
+	response := s.readPaneResponse(context.Background(), coordinator.PaneReadRequest{PaneID: "pane-1", Lines: 100, Format: "ansi"})
 	if response["error"] != nil {
 		t.Fatal(response)
 	}
@@ -1216,7 +1219,7 @@ func TestPhysicalCaptureBudgetIgnoresReaderLines(t *testing.T) {
 	t.Cleanup(func() { _ = s.herdrC.Close() })
 	s.dispatcher = coordinator.NewDispatcher(s.herdrC, s.state, nil, s.logger)
 	for range 4 {
-		response := s.readPaneResponse(context.Background(), map[string]any{"pane_id": "pane-1", "lines": 100, "format": "ansi"})
+		response := s.readPaneResponse(context.Background(), coordinator.PaneReadRequest{PaneID: "pane-1", Lines: 100, Format: "ansi"})
 		if response["error"] != nil || strings.Count(response["content"].(string), "\n")+1 != 100 || response["truncated"] != true {
 			t.Fatalf("100-row display response = %+v", response)
 		}
@@ -1251,7 +1254,7 @@ func TestLeaseActivationAndRestoreAreSourceBoundaries(t *testing.T) {
 		t.Fatal("navigation grace disabled physical source")
 	}
 	advance(panesize.ReleaseGrace)
-	s.paneSizeM.SweepExpired(context.Background())
+	s.paneSizeM.(*panesize.Manager).SweepExpired(context.Background())
 	settling := executeCapture(t, s, capturePage("settling A", "settling B"), false)
 	if settling.Capture.Admitted {
 		t.Fatal("restore settling archived a page")
@@ -1286,7 +1289,7 @@ func TestScrollbackLegacyHistoryMatchesAcrossPhoneLeaseCycle(t *testing.T) {
 		return result
 	}
 	before := check("before lease", "A", "B", "C", "D")
-	crossed, err := s.executeHistoryRead(context.Background(), captureRequest(s, false), func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+	crossed, err := s.executeHistoryRead(context.Background(), captureRequest(s, false), func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 		if _, _, err := s.paneSizeM.Acquire(context.Background(), "owner", "pane-1", 60, 20); err != nil {
 			return herdr.PaneRead{}, err
 		}
@@ -1307,7 +1310,7 @@ func TestScrollbackLegacyHistoryMatchesAcrossPhoneLeaseCycle(t *testing.T) {
 	}
 	check("release grace", "A", "B", "C", "D", "E")
 	advance(panesize.ReleaseGrace)
-	s.paneSizeM.SweepExpired(context.Background())
+	s.paneSizeM.(*panesize.Manager).SweepExpired(context.Background())
 	advance(4 * time.Second)
 	restored := check("after restore cleanup", "A", "B", "C", "D", "E", "F")
 	if restored.Capture.Snapshot.LeaseRevision == leased.Capture.Snapshot.LeaseRevision {
@@ -1362,7 +1365,7 @@ func TestScrollbackMetricGrowthDuringReadRemainsEligible(t *testing.T) {
 	agent, _ := s.state.Agent("pane-1")
 	agent.ScrollMaxOffset = 10
 	s.state.CommitInventory([]*coordinator.AgentState{agent}, s.state.RevisionCounter())
-	result, err := s.executeHistoryRead(context.Background(), captureRequest(s, false), func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+	result, err := s.executeHistoryRead(context.Background(), captureRequest(s, false), func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 		agent.ScrollMaxOffset = 20
 		s.state.CommitInventory([]*coordinator.AgentState{agent}, s.state.RevisionCounter())
 		return herdr.PaneRead{Content: []byte(capturePage("A", "B"))}, nil
@@ -1421,7 +1424,7 @@ func TestDifferentKeySamplingInversionHoldsPushedRows(t *testing.T) {
 	entered, release, done := make(chan struct{}), make(chan struct{}), make(chan coordinator.PaneReadResult, 1)
 	request := captureRequest(s, true)
 	go func() {
-		result, _ := s.executeHistoryRead(context.Background(), request, func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+		result, _ := s.executeHistoryRead(context.Background(), request, func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 			close(entered)
 			<-release
 			return herdr.PaneRead{Content: []byte(capturePage("H1", "H2", "C", "D", "E", "F", "G"))}, nil
@@ -1431,7 +1434,7 @@ func TestDifferentKeySamplingInversionHoldsPushedRows(t *testing.T) {
 	<-entered
 	secondSampled, secondRelease, secondDone := make(chan struct{}), make(chan struct{}), make(chan coordinator.PaneReadResult, 1)
 	go func() {
-		result, _ := s.executeHistoryRead(context.Background(), request, func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+		result, _ := s.executeHistoryRead(context.Background(), request, func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 			close(secondSampled)
 			<-secondRelease
 			return herdr.PaneRead{Content: []byte(capturePage("H1", "H2", "A", "B", "C", "D", "E"))}, nil
@@ -1491,7 +1494,7 @@ func TestNonClaudeInventoryDepartureForgetsGeometry(t *testing.T) {
 				t.Fatal(err)
 			}
 			advance(panesize.HistorySettleWindow)
-			read, err := s.paneSizeM.BeginHistoryRead(context.Background(), "pane-1", "terminal-1")
+			read, err := s.paneSizeM.(*panesize.Manager).BeginHistoryRead(context.Background(), "pane-1", "terminal-1")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1507,7 +1510,7 @@ func TestNonClaudeInventoryDepartureForgetsGeometry(t *testing.T) {
 			}
 			s.syncHistorySnapshot(s.state.InventorySnapshot())
 			s.syncHistorySnapshot(older)
-			read, err = s.paneSizeM.BeginHistoryRead(context.Background(), "pane-1", "terminal-1")
+			read, err = s.paneSizeM.(*panesize.Manager).BeginHistoryRead(context.Background(), "pane-1", "terminal-1")
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1550,8 +1553,8 @@ func TestViewportReadResizeFallbackSamplesAfterContent(t *testing.T) {
 				_, _, err := s.paneSizeM.Acquire(ctx, "owner", "pane-1", 70, 20)
 				return raw, err
 			})
-			response := s.readPaneResponse(context.Background(), map[string]any{
-				"pane_id": "pane-1", "format": format, "lines": 100, "terminal_columns": 70,
+			response := s.readPaneResponse(context.Background(), coordinator.PaneReadRequest{
+				PaneID: "pane-1", Format: format, Lines: 100, Columns: 70,
 			})
 			if response["error"] != nil || response["content"] != raw || response["viewport_only"] != true || response["resize_settling"] != true {
 				t.Fatalf("read missed resize during content capture: %+v", response)
@@ -1577,7 +1580,7 @@ func TestInlineAndUnsupportedLeaseReadsRemainRaw(t *testing.T) {
 		request := captureRequest(s, false)
 		request.Resized = true
 		raw := capturePage("A", "B")
-		result, err := s.executeHistoryRead(context.Background(), request, func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+		result, err := s.executeHistoryRead(context.Background(), request, func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 			return herdr.PaneRead{Content: []byte(raw)}, nil
 		})
 		if err != nil || result.Capture.Admitted || result.Response["content"] != raw {
@@ -1594,14 +1597,14 @@ func TestUnleasedTextReadLeavesLegacyANSIArchiveUnchanged(t *testing.T) {
 	}
 	raw := capturePage("visible C", "visible D")
 	installPaneReadFixture(t, s, func(context.Context) (string, error) { return raw, nil })
-	response := s.readPaneResponse(context.Background(), map[string]any{"pane_id": "pane-1", "format": "text", "lines": 100})
+	response := s.readPaneResponse(context.Background(), coordinator.PaneReadRequest{PaneID: "pane-1", Format: "text", Lines: 100})
 	if response["error"] != nil || response["content"] != raw || response["format"] != "text" {
 		t.Fatalf("text read did not return raw visible page: %+v", response)
 	}
 	if got := s.historyM.Content("pane-1", 0); got != retained {
 		t.Fatalf("text read changed ANSI archive: %q", got)
 	}
-	response = s.readPaneResponse(context.Background(), map[string]any{"pane_id": "pane-1", "format": "ansi", "lines": 100})
+	response = s.readPaneResponse(context.Background(), coordinator.PaneReadRequest{PaneID: "pane-1", Format: "ansi", Lines: 100})
 	want := capturePage("retained A", "retained B", "visible C", "visible D")
 	if response["error"] != nil || response["content"] != want {
 		t.Fatalf("ANSI read did not compose retained rows: %+v", response)
@@ -1612,13 +1615,13 @@ func TestTextReadDoesNotEnterPhysicalArchive(t *testing.T) {
 	s, _, _ := captureServer(t, true)
 	request := captureRequest(s, false)
 	request.Format = "text"
-	result, err := s.executeHistoryRead(context.Background(), request, func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+	result, err := s.executeHistoryRead(context.Background(), request, func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 		return herdr.PaneRead{Content: []byte(capturePage("A", "B"))}, nil
 	})
 	if err != nil || result.Capture.Admitted {
 		t.Fatalf("text result = %+v error=%v", result.Capture, err)
 	}
-	_, err = s.executeHistoryRead(context.Background(), request, func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+	_, err = s.executeHistoryRead(context.Background(), request, func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 		return herdr.PaneRead{}, errors.New("read failure")
 	})
 	if err == nil {
@@ -1869,7 +1872,7 @@ func TestRejectedPaneReadDoesNotRecordCustomAnswer(t *testing.T) {
 		s.state.CommitInventory([]*coordinator.AgentState{agent}, s.state.RevisionCounter())
 		return rejectedCustomAnswerPage, nil
 	})
-	response := s.readPaneResponse(context.Background(), map[string]any{"pane_id": "pane-1", "format": "ansi", "lines": 100})
+	response := s.readPaneResponse(context.Background(), coordinator.PaneReadRequest{PaneID: "pane-1", Format: "ansi", Lines: 100})
 	if response["error"] == nil {
 		t.Fatal("fixture read was not rejected")
 	}
@@ -1899,7 +1902,7 @@ func TestBackgroundHistoryContentGetsIndependentBudget(t *testing.T) {
 	advance(4 * time.Second)
 	request := captureRequest(s, true)
 	request.Background = true
-	_, err := s.executeHistoryRead(context.Background(), request, func(ctx context.Context, _ coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+	_, err := s.executeHistoryRead(context.Background(), request, func(ctx context.Context, _ coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 		deadline, ok := ctx.Deadline()
 		if !ok || time.Until(deadline) < 2900*time.Millisecond {
 			t.Errorf("content budget after validation=%v deadline=%v", time.Until(deadline), ok)
@@ -1927,7 +1930,7 @@ func TestNonClaudeBackgroundReadHasContentDeadline(t *testing.T) {
 	request := captureRequest(s, false)
 	request.Background = true
 	request.Agent.Agent = "codex"
-	_, err := s.executeHistoryRead(context.Background(), request, func(ctx context.Context, _ coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+	_, err := s.executeHistoryRead(context.Background(), request, func(ctx context.Context, _ coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 		deadline, ok := ctx.Deadline()
 		if !ok || time.Until(deadline) > 3*time.Second || time.Until(deadline) < 2900*time.Millisecond {
 			t.Errorf("non-Claude background deadline=%v remaining=%s", ok, time.Until(deadline))
@@ -1960,7 +1963,7 @@ func TestClaudeGeometryValidationKeepsPaneSizeOperationBound(t *testing.T) {
 	advance(4 * time.Second)
 	request := captureRequest(s, true)
 	request.Background = true
-	_, err := s.executeHistoryRead(context.Background(), request, func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+	_, err := s.executeHistoryRead(context.Background(), request, func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 		return herdr.PaneRead{Content: []byte(capturePage("A", "B"))}, nil
 	})
 	if err != nil {
@@ -2037,15 +2040,15 @@ func TestLimitedPhysicalQuestionKeepsCanonicalInteraction(t *testing.T) {
 		t.Fatal("question fixture did not parse")
 	}
 	installPaneReadFixture(t, s, func(context.Context) (string, error) { return rejectedCustomAnswerPage, nil })
-	response := s.readPaneResponse(context.Background(), map[string]any{"pane_id": "pane-1", "format": "ansi", "lines": 4})
+	response := s.readPaneResponse(context.Background(), coordinator.PaneReadRequest{PaneID: "pane-1", Format: "ansi", Lines: 4})
 	actual, _ := response["interaction"].(*question.Interaction)
 	if actual == nil {
-		t.Fatalf("limited question lost canonical interaction: attention=%v layout=%v", response["attention_kind"], response["question_layout"])
+		t.Fatalf("limited question lost canonical interaction: attention=%v", response["attention_kind"])
 	}
 	if actual.ID != expected.ID || actual.Question != expected.Question || len(actual.Options) != len(expected.Options) {
 		t.Fatalf("limited question changed canonical interaction: got=%+v want=%+v", actual, expected)
 	}
-	if response["attention_kind"] != question.AttentionQuestion || response["question_layout"] != true {
+	if response["attention_kind"] != question.AttentionQuestion {
 		t.Fatal("question metadata contradicts the canonical interaction")
 	}
 	if response["content"] == rejectedCustomAnswerPage || question.Parse(response["content"].(string), "claude") != nil {
@@ -2069,7 +2072,7 @@ func TestSharedPaneQuestionReadersOwnNestedInteraction(t *testing.T) {
 	physical, revision := s.physicalHistorySource(captureRequest(s, true).Agent)
 	options := coordinator.PaneReadOptions{Physical: physical, SourceRevision: revision, Execute: s.executeHistoryRead, FollowerJoined: func() { joined <- struct{}{} }}
 	read := func() {
-		response, _ := s.dispatcher.HandleReadPaneWithOptions(context.Background(), map[string]any{"pane_id": "pane-1", "format": "ansi", "lines": 4}, options)
+		response, _ := s.dispatcher.HandleReadPaneWithOptions(context.Background(), coordinator.PaneReadRequest{PaneID: "pane-1", Format: "ansi", Lines: 4}, options)
 		s.prepareAcceptedPaneInteraction("pane-1", response)
 		results <- response
 	}

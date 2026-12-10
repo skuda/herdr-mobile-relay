@@ -1,9 +1,10 @@
 <script lang="ts">
   import { onDestroy, untrack } from 'svelte';
+  import { createDirectoryLoader } from '$lib/directory-loader';
   import DirectoryPicker from '$components/DirectoryPicker.svelte';
   import Button from '$components/ui/Button.svelte';
   import Card from '$components/ui/Card.svelte';
-  import { suggestedLaunchName } from '$lib/launch';
+  import { launchAbandoned, launchConfirmed, launchDirectoryUnavailable, launchError, launchTaskHint, launchWorkspaceSuffix, suggestedLaunchName } from '$lib/launch';
   import { replaceView } from '$lib/router';
   import { relayStore } from '$lib/store';
 
@@ -39,13 +40,13 @@
   // when it becomes ready; without this the first-connected relay wins the
   // race and the link's workspace and directory are silently dropped.
   let requestedRelayPending = untrack(() => Boolean(requestedRelayId));
-  let directoryLoadGeneration = 0;
   let directoryRelayId = $state('');
-  let directoryBrowser: HTMLDivElement;
+  let directoryBrowser = $state<HTMLDivElement>();
 
   const connectedRelays = $derived($relays.filter((relay) => {
     const connection = $connections.get(relay.id);
-    return connection?.status === 'connected' && connection.inventory.state === 'ready';
+    return connection?.status === 'connected' && connection.inventory.state === 'ready'
+      && connection.capabilities.includes('agent_launch');
   }));
   const unavailableRelays = $derived($relays.filter((relay) => {
     const connection = $connections.get(relay.id);
@@ -115,33 +116,27 @@
         directoryRelayId = relayId;
         name = suggestedLaunchName(initialPath, profileId);
       }
-      void loadDirectory(initialPath);
+      void directoryLoader.load(initialPath);
     }
   });
 
-  async function loadDirectory(path: string) {
-    const loadRelayId = relayId;
-    const loadConnection = connection;
-    const generation = ++directoryLoadGeneration;
-    if (!loadRelayId || !loadConnection?.capabilities.includes('directory_browser')) return;
-    try {
-      const listing = await relayStore.listDirectories(loadRelayId, path);
-      if (generation !== directoryLoadGeneration || relayId !== loadRelayId) return;
+  const directoryLoader = createDirectoryLoader(
+    () => ({ relayId, connection }),
+    (listing, loadRelayId) => {
       directoryOpen = false;
       cwd = listing.current.path;
       directoryRelayId = loadRelayId;
       name = suggestedLaunchName(cwd, profileId);
-    } catch {
-      // The store exposes the relay error next to the directory browser.
-    }
-  }
+    },
+    () => {},
+  );
 
   function updateName() {
     name = suggestedLaunchName(cwd, profileId);
   }
 
   function closeDirectoryForOtherField(event: FocusEvent) {
-    if (event.target instanceof Node && !directoryBrowser.contains(event.target)) directoryOpen = false;
+    if (event.target instanceof Node && !directoryBrowser?.contains(event.target)) directoryOpen = false;
   }
 
   function abandonLaunch() {
@@ -160,12 +155,12 @@
     const launch = activeLaunch;
     if (!launch || (launch.relayId === relayId && connection?.status === 'connected' && !readOnly)) return;
     abandonLaunch();
-    status = 'Launch confirmation stopped. Check Agents before starting again; the desktop launch may still finish.';
+    status = launchAbandoned;
     error = true;
   });
 
   onDestroy(() => {
-    ++directoryLoadGeneration;
+    directoryLoader.cancel();
     abandonLaunch();
   });
 
@@ -189,7 +184,7 @@
       }, undefined, false, launch.controller.signal);
       if (activeLaunch !== launch) return;
       const warning = String(result.data?.warning || '');
-      status = warning || 'Start confirmed. Refreshing agent list.';
+      status = warning || launchConfirmed;
       error = Boolean(warning);
       prompt = '';
       name = '';
@@ -198,7 +193,7 @@
       replaceView({ view: 'agents' });
     } catch (caught) {
       if (activeLaunch !== launch) return;
-      status = `${(caught as Error).message}. Check Agents before starting again; a tab may already exist.`;
+      status = launchError(caught as Error);
       error = true;
       relayStore.showToast(status, true);
     } finally {
@@ -224,7 +219,7 @@
       {/if}
       {#if readOnly}<p class="warning" role="status">This paired device has read-only access to the selected relay.</p>{/if}
       {#if targetWorkspace}
-        <p class="hint">New tab in workspace <strong>{targetWorkspace.label}</strong>. The desktop keeps its current focus.</p>
+        <p class="hint">New tab in workspace <strong>{targetWorkspace.label}</strong>.{launchWorkspaceSuffix}</p>
       {/if}
 
       <label for="launch-profile">Agent</label>
@@ -244,17 +239,17 @@
       {/if}
 
       <span id="launch-cwd-label" class="field-label">Working Directory</span>
-      <div bind:this={directoryBrowser} class:open={directoryOpen} class="directory-browser" aria-labelledby="launch-cwd-label">
-        <DirectoryPicker
-          {connection}
-          {cwd}
-          listId="launch-directory-list"
-          bind:open={directoryOpen}
-          onselect={loadDirectory}
-          notice={!connection?.capabilities.includes('directory_browser') ? 'Update and restart this computer’s relay to browse directories.' : ''}
-          emptyNotice="This folder has no subdirectories. It remains selected."
-        />
-      </div>
+      <DirectoryPicker
+        labelId="launch-cwd-label"
+        bind:element={directoryBrowser}
+        {connection}
+        {cwd}
+        listId="launch-directory-list"
+        bind:open={directoryOpen}
+        onselect={directoryLoader.load}
+        notice={!connection?.capabilities.includes('directory_browser') ? launchDirectoryUnavailable : ''}
+        emptyNotice="This folder has no subdirectories. It remains selected."
+      />
       {#if atHome}
         <p id="launch-cwd-hint" class="hint" role="status">Agents cannot start in the home folder itself. Tap the folder above to pick a project folder.</p>
       {:else}
@@ -266,7 +261,7 @@
 
       <label for="launch-prompt">Initial task <span class="optional">(optional)</span></label>
       <textarea id="launch-prompt" bind:value={prompt} maxlength="100000" placeholder="Describe the task to start…"></textarea>
-      <p class="hint">Sent to the agent as its first prompt after it starts.</p>
+      <p class="hint">{launchTaskHint}</p>
       <Button type="submit" aria-describedby={atHome ? 'launch-cwd-hint' : undefined} disabled={submitting || readOnly || atHome || connection?.directoryLoading || directoryRelayId !== relayId || !relayId || !profileId || !cwd || !name}>Start Agent</Button>
       {#if status}
         <p class:error class="form-status" role="status">{status}</p>

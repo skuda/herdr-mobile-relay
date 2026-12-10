@@ -8,7 +8,8 @@ import {
   agentLastActiveAt,
   agentNeedsInspection,
   agentStatusGroup,
-  agentStatusTone,
+  agentStatusMarks,
+  waitingPreview,
   agentUpdatedAt,
   approvalOptions,
   mergeAgentDetails,
@@ -43,7 +44,7 @@ import {
   stripAnsi,
   TERMINAL_REPEATED_RUN_LIMIT,
   TERMINAL_SEPARATOR_TOKEN,
-  terminalHtml,
+  terminalHtmlRows,
   trimTrailingDecoration,
 } from '$lib/terminal';
 import { VirtualTerminalIndex } from '$lib/virtual-terminal';
@@ -130,9 +131,9 @@ describe('protocol and setup parsing', () => {
       host: 'app.example.com',
     } as Location)).toBeNull();
 
-    const encoded = encodeURIComponent(JSON.stringify({ pane_id: 'w1:p1', host: 'Fedora', action: 'approve', index: 0, total: 3 }));
-    expect(parseNotificationTarget(encoded)).toMatchObject({ pane_id: 'w1:p1', action: 'approve', index: 0, total: 3 });
-    expect(parseNotificationTarget(encodeURIComponent(JSON.stringify({ pane_id: 'w1:p1', action: 'approve', index: 9, total: 3 })))).toBeNull();
+    const encoded = encodeURIComponent(JSON.stringify({ pane_id: 'w1:p1', host: 'Fedora', notification_id: 'event-1' }));
+    expect(parseNotificationTarget(encoded)).toEqual({ pane_id: 'w1:p1', host: 'Fedora', notification_id: 'event-1' });
+    expect(parseNotificationTarget(encodeURIComponent(JSON.stringify({ host: 'Fedora' })))).toBeNull();
     expect(parseNotificationTarget('%not-json')).toBeNull();
     expect(stateFromLocation({ hash: '#pane=%invalid' } as Location)).toEqual({ view: 'agents' });
     expect(stateFromLocation({ hash: '#history=relay%3A%3Apane-1' } as Location)).toEqual({
@@ -187,7 +188,8 @@ describe('terminal rendering', () => {
     expect(ansi256Color(6)).toBe('#1abc9c');
     expect(ansi256Color(196)).toBe('rgb(255,0,0)');
     expect(ansiToHtml('\x1b[38;5;6mSearch\x1b[0m')).toMatch(/color:#1abc9c/);
-    const html = terminalHtml('<img src=x onerror=alert(1)> \x1b[1mready\x1b[0m');
+    const [row] = terminalHtmlRows('<img src=x onerror=alert(1)> \x1b[1mready\x1b[0m');
+    const html = row.html;
     expect(html).toContain('&lt;img src=x onerror=alert(1)&gt;');
     expect(html).not.toContain('<img');
     expect(html).toContain('font-weight:700');
@@ -309,7 +311,7 @@ describe('terminal rendering', () => {
     ].join('\n');
 
     const readable = renderTerminalContent(frame, 'ansi');
-    const preserved = renderTerminalContent(frame, 'ansi', true);
+    const preserved = renderTerminalContent(frame, 'ansi', { preserveLayout: true });
 
     expect(stripAnsi(readable.display).split('\n')).toHaveLength(2);
     expect(stripAnsi(preserved.display).split('\n')).toEqual(frame.split('\n'));
@@ -320,7 +322,7 @@ describe('terminal rendering', () => {
     expect(preserved.html).toContain('<span class="terminal-cell terminal-cell-box terminal-cell-arc terminal-cell-arc-down-right">╭</span>');
     expect(preserved.html).toContain(`class="terminal-cell-horizontal terminal-cell-horizontal-single" style="width:calc(40 * var(--terminal-cell-width, 1ch))">${'─'.repeat(40)}</span>`);
     expect(preserved.html).toContain('<span class="terminal-cell terminal-cell-box terminal-cell-arc terminal-cell-arc-down-left">╮</span>');
-    const mixedBorders = renderTerminalContent('╘╿├┤┴', 'ansi', true);
+    const mixedBorders = renderTerminalContent('╘╿├┤┴', 'ansi', { preserveLayout: true });
     expect(stripAnsi(mixedBorders.display)).toBe('╘╿├┤┴');
     expect(mixedBorders.html.match(/terminal-cell-box/g)).toHaveLength(5);
     expect(mixedBorders.html).not.toContain('<span class="terminal-cell">');
@@ -332,12 +334,12 @@ describe('terminal rendering', () => {
       `│ ${'Metric'.padEnd(78)}│`,
       `└${'─'.repeat(80)}┘`,
     ].join('\n');
-    const preserved = renderTerminalContent(desktopTable, 'ansi', true);
+    const preserved = renderTerminalContent(desktopTable, 'ansi', { preserveLayout: true });
     expect(preserved.rows.every((row) => row.fixedGrid)).toBe(true);
 
     // The stale-width content row keeps its full cells and is marked for the
     // per-row horizontal scroller; only the borders collapse to separators.
-    const resizedHistory = renderTerminalContent(desktopTable, 'ansi', true, false, 40);
+    const resizedHistory = renderTerminalContent(desktopTable, 'ansi', { preserveLayout: true, preserveLineEnds: false, maxFixedGridColumns: 40 });
     expect(resizedHistory.rows.every((row) => !row.fixedGrid)).toBe(true);
     expect(resizedHistory.rows.filter((row) => row.separator)).toHaveLength(2);
     const wideRow = resizedHistory.rows.find((row) => row.wideGrid)!;
@@ -351,7 +353,7 @@ describe('terminal rendering', () => {
       `┌${'─'.repeat(38)}┐`,
       `│ ${'Metric'.padEnd(36)}│`,
       `└${'─'.repeat(38)}┘`,
-    ].join('\n'), 'ansi', true, false, 40);
+    ].join('\n'), 'ansi', { preserveLayout: true, preserveLineEnds: false, maxFixedGridColumns: 40 });
     expect(currentTable.rows.every((row) => row.fixedGrid && !row.wideGrid)).toBe(true);
     expect(currentTable.html.match(/terminal-grid-line/g)).toHaveLength(3);
     expect(currentTable.html).not.toContain('terminal-wide-grid');
@@ -365,7 +367,7 @@ describe('terminal rendering', () => {
       `│ ${'Combined'.padEnd(27)}│ ${'156'.padEnd(32)}│`,
       `└${'─'.repeat(30)}┴${'─'.repeat(30)}┘`,
     ].join('\n');
-    const resized = renderTerminalContent(table, 'ansi', true, false, 40);
+    const resized = renderTerminalContent(table, 'ansi', { preserveLayout: true, preserveLineEnds: false, maxFixedGridColumns: 40 });
     expect(resized.rows.filter((row) => row.separator)).toHaveLength(3);
     expect(resized.rows.filter((row) => row.wideGrid)).toHaveLength(2);
     expect(resized.display).not.toContain('┬');
@@ -378,16 +380,14 @@ describe('terminal rendering', () => {
       `┌${'─'.repeat(17)}┬${'─'.repeat(17)}┐`,
       `│ ${'x'.padEnd(16)}│ ${'y'.padEnd(16)}│`,
       `└${'─'.repeat(17)}┴${'─'.repeat(17)}┘`,
-    ].join('\n'), 'ansi', true, false, 40);
+    ].join('\n'), 'ansi', { preserveLayout: true, preserveLineEnds: false, maxFixedGridColumns: 40 });
     expect(narrow.rows.every((row) => row.fixedGrid)).toBe(true);
 
     // A wide row of empty cells is content (cell walls), never a border rule.
     const emptyCells = renderTerminalContent(
       `│${' '.repeat(30)}│${' '.repeat(30)}│`,
       'ansi',
-      true,
-      false,
-      40,
+      { preserveLayout: true, preserveLineEnds: false, maxFixedGridColumns: 40 },
     );
     expect(emptyCells.rows.filter((row) => row.separator)).toHaveLength(0);
   });
@@ -397,22 +397,22 @@ describe('terminal rendering', () => {
     // corners or junctions. Wider than the phone, it used to fall through to
     // ordinary text and wrap, leaving a short second line under a full one.
     for (const stroke of ['─', '━', '═']) {
-      const wide = renderTerminalContent(stroke.repeat(74), 'ansi', true, true, 59);
+      const wide = renderTerminalContent(stroke.repeat(74), 'ansi', { preserveLayout: true, preserveLineEnds: true, maxFixedGridColumns: 59 });
       expect(wide.rows.filter((row) => row.separator)).toHaveLength(1);
       expect(wide.rows.every((row) => !row.text.includes(stroke))).toBe(true);
     }
 
     // A rule that fits is drawn as cells, which keeps the stroke continuous.
-    const fits = renderTerminalContent('─'.repeat(40), 'ansi', true, true, 59);
+    const fits = renderTerminalContent('─'.repeat(40), 'ansi', { preserveLayout: true, preserveLineEnds: true, maxFixedGridColumns: 59 });
     expect(fits.rows[0].fixedGrid).toBe(true);
 
     // Without a width lease there is nothing to fold it into, so the rule stays
     // a grid row the pane scrolls sideways — still never a wrapped stub.
-    const unleased = renderTerminalContent('─'.repeat(74), 'ansi', true, true, 0);
+    const unleased = renderTerminalContent('─'.repeat(74), 'ansi', { preserveLayout: true, preserveLineEnds: true, maxFixedGridColumns: 0 });
     expect(unleased.rows[0].fixedGrid).toBe(true);
 
     // Prose that merely contains a stroke is still prose, and still re-wraps.
-    const prose = renderTerminalContent(`Connected ─ ${'detail '.repeat(20)}`, 'ansi', true, true, 59);
+    const prose = renderTerminalContent(`Connected ─ ${'detail '.repeat(20)}`, 'ansi', { preserveLayout: true, preserveLineEnds: true, maxFixedGridColumns: 59 });
     expect(prose.rows[0].separator).toBe(false);
     expect(prose.rows[0].fixedGrid).toBe(false);
   });
@@ -423,7 +423,7 @@ describe('terminal rendering', () => {
     // stroke with a short offcut hanging under it.
     const reflowed = renderTerminalContent(
       [`${'─'.repeat(59)}`, `${'─'.repeat(15)}`].join('\n'),
-      'ansi', true, true, 59,
+      'ansi', { preserveLayout: true, preserveLineEnds: true, maxFixedGridColumns: 59 },
     );
     expect(reflowed.rows.filter((row) => row.separator)).toHaveLength(1);
     expect(reflowed.rows).toHaveLength(1);
@@ -431,14 +431,14 @@ describe('terminal rendering', () => {
     // Several continuation rows collapse into the same single rule.
     const long = renderTerminalContent(
       ['─'.repeat(59), '─'.repeat(59), '─'.repeat(12)].join('\n'),
-      'ansi', true, true, 59,
+      'ansi', { preserveLayout: true, preserveLineEnds: true, maxFixedGridColumns: 59 },
     );
     expect(long.rows).toHaveLength(1);
 
     // Two rules that each fit were never one line, so they stay two.
     const deliberate = renderTerminalContent(
       ['─'.repeat(20), '─'.repeat(20)].join('\n'),
-      'ansi', true, true, 59,
+      'ansi', { preserveLayout: true, preserveLineEnds: true, maxFixedGridColumns: 59 },
     );
     expect(deliberate.rows).toHaveLength(2);
     expect(deliberate.rows.every((row) => row.fixedGrid)).toBe(true);
@@ -446,7 +446,7 @@ describe('terminal rendering', () => {
     // A full-width rule followed by content keeps both.
     const followed = renderTerminalContent(
       ['─'.repeat(59), 'next line'].join('\n'),
-      'ansi', true, true, 59,
+      'ansi', { preserveLayout: true, preserveLineEnds: true, maxFixedGridColumns: 59 },
     );
     expect(followed.rows).toHaveLength(2);
     expect(followed.rows[1].text).toBe('next line');
@@ -457,7 +457,7 @@ describe('terminal rendering', () => {
     // wrap is baked in, so the row keeps its full text and the browser wraps it.
     const prose = '\x1b[1mBoth questions answered\x1b[0m — the pane window reflows to the '
       + 'current width, so history rows re-wrap on the phone.';
-    const rendered = renderTerminalContent(prose, 'ansi', true, false, 40);
+    const rendered = renderTerminalContent(prose, 'ansi', { preserveLayout: true, preserveLineEnds: false, maxFixedGridColumns: 40 });
     expect(rendered.rows).toHaveLength(1);
     expect(rendered.rows[0].fixedGrid).toBe(false);
     expect(rendered.rows[0].text).toBe(stripAnsi(prose));
@@ -479,7 +479,7 @@ describe('terminal rendering', () => {
 
 
   it('rejects redraw header matches and validates prepends near the visible anchor', () => {
-    const render = (rows: string[]) => renderTerminalContent(rows.join('\n'), 'ansi', true, true, 40).rows;
+    const render = (rows: string[]) => renderTerminalContent(rows.join('\n'), 'ansi', { preserveLayout: true, preserveLineEnds: true, maxFixedGridColumns: 40 }).rows;
     const header = Array.from({ length: 8 }, (_, i) => `header ${i}`);
     const previous = [...header, ...Array.from({ length: 492 }, (_, i) => i.toString(36).padStart(3, '0'))];
     const redraw = [...Array.from({ length: 20 }, (_, i) => `redraw ${i}`), ...header, ...previous.slice(28)];
@@ -491,7 +491,7 @@ describe('terminal rendering', () => {
   });
 
   it('detects prepends around short blank and repeated contextual rows', () => {
-    const render = (rows: string[]) => renderTerminalContent(rows.join('\n'), 'ansi', true, true, 40).rows;
+    const render = (rows: string[]) => renderTerminalContent(rows.join('\n'), 'ansi', { preserveLayout: true, preserveLineEnds: true, maxFixedGridColumns: 40 }).rows;
     for (const rows of [
       ['abc', 'def', 'ghi', 'jkl', 'mno', 'pqr', 'stu', 'vwx'],
       ['', '', 'context A', '', 'context B', '', 'context C', 'end'],
@@ -503,21 +503,21 @@ describe('terminal rendering', () => {
   });
 
   it('detects a three-row crop with the anchor inside a long blank run', () => {
-    const render = (rows: string[]) => renderTerminalContent(rows.join('\n'), 'ansi', true, true, 40).rows;
+    const render = (rows: string[]) => renderTerminalContent(rows.join('\n'), 'ansi', { preserveLayout: true, preserveLineEnds: true, maxFixedGridColumns: 40 }).rows;
     const previous = Array.from({ length: 200 }, (_, index) => index >= 100 && index < 135 ? '' : `log line ${index}`);
     const current = [...previous.slice(3), 'new A', 'new B', 'new C'];
     expect(renderedRowShift(render(previous), render(current), 115)).toBe(3);
   });
 
   it('keeps a surviving anchor when footer rows change nearby', () => {
-    const render = (rows: string[]) => renderTerminalContent(rows.join('\n'), 'ansi', true, true, 40).rows;
+    const render = (rows: string[]) => renderTerminalContent(rows.join('\n'), 'ansi', { preserveLayout: true, preserveLineEnds: true, maxFixedGridColumns: 40 }).rows;
     const previous = Array.from({ length: 80 }, (_, i) => `line ${i}`);
     const current = [...previous.slice(3, 70), ...Array.from({ length: 13 }, (_, i) => `new footer ${i}`)];
     expect(renderedRowShift(render(previous), render(current), 55)).toBe(3);
   });
 
   it('finds crop and prepend context after a 32-row blank head', () => {
-    const render = (rows: string[]) => renderTerminalContent(rows.join('\n'), 'ansi', true, true, 40).rows;
+    const render = (rows: string[]) => renderTerminalContent(rows.join('\n'), 'ansi', { preserveLayout: true, preserveLineEnds: true, maxFixedGridColumns: 40 }).rows;
     const rows = [...Array.from({ length: 40 }, () => ''), ...Array.from({ length: 40 }, (_, i) => `line ${i}`)];
     const prefix = ['archive A', 'archive B'];
     expect(renderedRowShift(render([...prefix, ...rows]), render(rows), 55)).toBe(2);
@@ -546,29 +546,56 @@ describe('terminal rendering', () => {
     expect(readable).toContain('Claude status');
     expect(readable).toContain('Pi status');
 
-    const preserved = stripAnsi(renderTerminalContent(frame, 'ansi', true).display);
+    const preserved = stripAnsi(renderTerminalContent(frame, 'ansi', { preserveLayout: true }).display);
     expect(preserved).toBe(stripAnsi(frame));
   });
 });
 
 describe('agent state and sorting', () => {
-  it('maps active agent states to semantic indicator tones', () => {
-    expect(agentStatusTone(agent({ status: 'working' }))).toBe('warning');
-    expect(agentStatusTone(agent({
-      status: 'blocked', attention_kind: 'approval', attention_capable: true,
-    }))).toBe('danger');
-    expect(agentStatusTone(agent({
-      status: 'blocked', attention_kind: 'unknown', attention_capable: true,
-    }))).toBe('warning');
-    expect(agentStatusGroup(agent({
-      status: 'blocked', attention_kind: 'chat', attention_capable: true,
-    }))).toBe('ready');
-    expect(agentStatusTone(agent({ status: 'done' }))).toBe('success');
-    // An idle agent the phone has already opened is still ready for input, so
-    // it keeps the ready (green ring) tone rather than the unknown-state grey.
-    expect(agentStatusTone(agent({ status: 'idle' }))).toBe('ready');
-    expect(agentStatusTone(agent({ status: 'ready' }))).toBe('ready');
-    expect(agentStatusTone(agent({ status: 'exited' }))).toBe('muted');
+  it.each([
+    ...['done', 'complete', 'completed', 'finished', 'success', 'succeeded', 'unread']
+      .map((status) => [status, undefined, 'done', 'check', 'New result'] as const),
+    ['working', undefined, 'working', 'chevron', 'Working'],
+    ['blocked', 'approval', 'blocked', 'square', 'Needs input'],
+    ['blocked', 'question', 'blocked', 'square', 'Needs input'],
+    ['blocked', 'unknown', 'attention', 'triangle', 'Needs inspection'],
+    ['blocked', undefined, 'attention', 'triangle', 'Needs inspection'],
+    ['blocked', 'chat', 'ready', 'ring', 'Idle'],
+    ['idle', undefined, 'ready', 'ring', 'Idle'],
+    ['ready', undefined, 'ready', 'ring', 'Idle'],
+    ['exited', undefined, 'other', 'dash', 'Status unknown'],
+  ] as const)('maps %s (%s) to %s with a %s', (status, attention_kind, expected, shape, label) => {
+    const group = agentStatusGroup(agent({ status, attention_kind }));
+    expect(group).toBe(expected);
+    expect(agentStatusMarks[group]).toMatchObject({ shape, label });
+  });
+
+  it('bounds waiting text by Unicode characters and keeps literal command punctuation', () => {
+    const command = "printf '%s' \"<out>&|\"";
+    const decorated = `\x1b[31m${command}\x1b[0m\x00 \r\n\t\x1b]8;;https://example.test\x1b\\file\x1b]8;;\x07`;
+    expect(waitingPreview(agent({ command: decorated }), null)).toBe(`${command} file`);
+    const prefix = `${command} `;
+    const limit = 400 - prefix.length;
+    expect(waitingPreview(agent({ command: prefix + '🧪'.repeat(limit) }), null)).toBe(prefix + '🧪'.repeat(limit));
+    const truncated = waitingPreview(agent({ command: prefix + '🧪'.repeat(limit + 1) }), null);
+    expect([...truncated]).toHaveLength(400);
+    expect(truncated).toBe(prefix + '🧪'.repeat(limit - 1) + '…');
+  });
+
+  it.each(['\x1b]', '\x9d'])('discards a truncated hyperlink payload from commands and prompt fallbacks', (osc) => {
+    const truncated = `view ${osc}8;;https://example.test/?token=sample\x1b[31m`;
+    expect(waitingPreview(agent({ command: truncated }), null)).toBe('view');
+    expect(waitingPreview(agent({ prompt: `$ ${truncated}\nprivate payload continuation` }), null)).toBe('view');
+  });
+
+  it('does not treat BEL as the end of a device control string', () => {
+    expect(waitingPreview(agent({ command: 'view \x1bPprivate\x07payload' }), null)).toBe('view');
+  });
+
+  it.each(['\x1b[', '\x9b'])('discards truncated CSI parameters from waiting text', (csi) => {
+    const truncated = `view ${csi}38;2;255`;
+    expect(waitingPreview(agent({ command: truncated }), null)).toBe('view');
+    expect(waitingPreview(agent({ prompt: `$ ${truncated}\n` }), null)).toBe('view');
   });
 
   it('resolves the tab name from the Herdr tab label over the pane name', () => {
@@ -631,7 +658,7 @@ describe('agent state and sorting', () => {
     };
     const question = agent({
       status: 'blocked', attention_kind: 'question', attention_capable: true,
-      interaction: first, question_layout: true,
+      interaction: first,
     });
     const responding = new Set([question.pane_id]);
     const misses = new Map<string, number>();
@@ -645,7 +672,7 @@ describe('agent state and sorting', () => {
     )[0];
     expect(working).toMatchObject({
       status: 'blocked', attention_kind: 'question',
-      interaction: first, question_layout: true,
+      interaction: first,
     });
 
     const chat = mergeAgentList(
@@ -657,7 +684,7 @@ describe('agent state and sorting', () => {
     )[0];
     expect(chat).toMatchObject({
       status: 'blocked', attention_kind: 'question',
-      interaction: first, question_layout: true,
+      interaction: first,
     });
 
     const nextQuestion = mergeAgentList(
@@ -665,14 +692,14 @@ describe('agent state and sorting', () => {
       'relay',
       [agent({
         status: 'blocked', attention_kind: 'question', attention_capable: true,
-        interaction: second, question_layout: true,
+        interaction: second,
       })],
       misses,
       responding,
     )[0];
     expect(nextQuestion).toMatchObject({
       status: 'blocked', attention_kind: 'question',
-      interaction: second, question_layout: true,
+      interaction: second,
     });
   });
 
@@ -683,21 +710,21 @@ describe('agent state and sorting', () => {
     };
     const question = agent({
       status: 'blocked', attention_kind: 'question', attention_capable: true,
-      interaction, question_layout: true,
+      interaction,
     });
     const approval = agent({
       status: 'blocked', attention_kind: 'approval', attention_capable: true,
-      options: ['Approve', 'Reject'], interaction: null, question_layout: false,
+      options: ['Approve', 'Reject'], interaction: null,
     });
     expect(mergeAgentDetails(question, approval)).toMatchObject({
       status: 'blocked', attention_kind: 'approval',
-      options: ['Approve', 'Reject'], interaction: null, question_layout: false,
+      options: ['Approve', 'Reject'], interaction: null,
     });
 
     const sparse = agent({ status: 'blocked', attention_capable: true });
-    expect(mergeAgentDetails(question, sparse)).toMatchObject({
-      interaction, question_layout: true,
-    });
+    expect(mergeAgentDetails(question, sparse)).toMatchObject({ interaction });
+    expect(mergeAgentDetails(question, { ...sparse, interaction: null }).interaction).toBeNull();
+    expect(mergeAgentDetails(question, { ...sparse, attention_kind: 'unknown' }).interaction).toBeUndefined();
   });
 
   it('uses terminal-only fallback for relays without attention classification', () => {
@@ -710,7 +737,7 @@ describe('agent state and sorting', () => {
     expect(normalized).toMatchObject({
       attention_kind: 'unknown',
       attention_capable: false,
-      question_layout: false,
+      interaction: null,
     });
     expect(normalized.options).toBeUndefined();
     expect(approvalOptions(normalized)).toEqual([]);
@@ -728,7 +755,13 @@ describe('agent state and sorting', () => {
   it('uses explicit and legacy session titles without exposing identifiers', () => {
     expect(sessionName({ session_name: ' Current title ', session: '/opaque/session.jsonl' })).toBe('Current title');
     expect(sessionName({ session: 'Legacy session title' })).toBe('Legacy session title');
-    expect(sessionName({ session: '/home/user/.omp/session.jsonl' })).toBe('');
+    expect(sessionName({ session: 'CI/CD cleanup' })).toBe('CI/CD cleanup');
+    expect(sessionName({ session: 'Repair truncated events.jsonl' })).toBe('Repair truncated events.jsonl');
+    expect(sessionName({ session: '/review the parser' })).toBe('/review the parser');
+    expect(sessionName({ session: 'sessions/session.jsonl' })).toBe('sessions/session.jsonl');
+    expect(sessionName({ session: '/home/user/.pi/agent/sessions/session.jsonl' })).toBe('');
+    expect(sessionName({ session: '~/sessions/session.jsonl' })).toBe('');
+    expect(sessionName({ session: 'C:\\sessions\\state.db' })).toBe('');
     expect(sessionName({ session: '019ff024-28dd-7000-8fc4-6961c8ca619b' })).toBe('');
     expect(sessionName({ session_name: '', session: 'stale legacy title' })).toBe('');
   });

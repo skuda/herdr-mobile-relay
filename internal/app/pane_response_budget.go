@@ -43,7 +43,7 @@ func fitPaneContentResponse(response map[string]any) map[string]any {
 			response["no_echo_prompt"] = prompt
 		}
 		if content == "" {
-			for _, key := range []string{"attention_kind", "prompt", "command", "options", "interaction", "question_layout"} {
+			for _, key := range []string{"attention_kind", "prompt", "command", "options", "interaction"} {
 				delete(response, key)
 			}
 		}

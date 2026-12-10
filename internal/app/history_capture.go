@@ -29,19 +29,36 @@ type historyReadToken struct {
 	pendingSequence uint64
 }
 
+// historyPaneSizer is the history geometry API of the TUI lease manager.
+type historyPaneSizer interface {
+	LeaseHistoryState(paneID, terminalID string) (bool, uint64)
+	BeginHistoryRead(ctx context.Context, paneID, terminalID string) (*panesize.HistoryRead, error)
+	HistoryReadFence(paneID, terminalID string) panesize.HistoryFence
+	HistoryReadUnsafe(paneID, terminalID string) bool
+	HistoryTerminalReplaced(paneID, terminalID string) bool
+	ForgetHistoryPane(paneID, terminalID string)
+}
+
+// historySizer is nil on backends whose lease manager has no history geometry.
+func (s *Server) historySizer() historyPaneSizer {
+	sizer, _ := s.paneSizeM.(historyPaneSizer)
+	return sizer
+}
+
 func (s *Server) physicalHistorySource(agent *coordinator.AgentState) (bool, uint64) {
-	if agent == nil || s.paneSizeM == nil || !s.paneSizeM.Available() {
+	sizer := s.historySizer()
+	if agent == nil || sizer == nil || !s.paneSizeM.Available() {
 		return false, 0
 	}
-	leased, revision := s.paneSizeM.LeaseHistoryState(agent.PaneID, agent.TerminalID)
+	leased, revision := sizer.LeaseHistoryState(agent.PaneID, agent.TerminalID)
 	return leased && agent.UsesNoScrollbackHistory(), revision
 }
 
-func (s *Server) readPaneResponse(ctx context.Context, message map[string]any) map[string]any {
-	paneID, _ := message["pane_id"].(string)
+func (s *Server) readPaneResponse(ctx context.Context, request coordinator.PaneReadRequest) map[string]any {
+	paneID := request.PaneID
 	agent, _ := s.state.Agent(paneID)
 	physical, leaseRevision := s.physicalHistorySource(agent)
-	response, _ := s.dispatcher.HandleReadPaneWithOptions(ctx, message, coordinator.PaneReadOptions{
+	response, _ := s.dispatcher.HandleReadPaneWithOptions(ctx, request, coordinator.PaneReadOptions{
 		Physical: physical, SourceRevision: leaseRevision,
 		Execute: s.executeHistoryRead,
 		ResizedRecently: func() bool {
@@ -49,9 +66,6 @@ func (s *Server) readPaneResponse(ctx context.Context, message map[string]any) m
 		},
 	})
 	s.prepareAcceptedPaneInteraction(paneID, response)
-	if target, ok := message["target"]; ok {
-		response["target"] = target
-	}
 	return response
 }
 
@@ -90,11 +104,12 @@ func historyContentContext(ctx context.Context, background bool) (context.Contex
 	return ctx, func() {}
 }
 
-func (s *Server) executeHistoryRead(ctx context.Context, request coordinator.PaneReadRequest,
-	readContent func(context.Context, coordinator.PaneReadRequest) (herdr.PaneRead, error),
+func (s *Server) executeHistoryRead(ctx context.Context, request coordinator.PaneCaptureRequest,
+	readContent func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error),
 ) (coordinator.PaneReadResult, error) {
 	scrollMetricsRevision := s.state.ScrollMetricsRevision(request.PaneID)
 	agent := request.Agent
+	sizer := s.historySizer()
 	if agent == nil || !isClaudeLike(agent.Agent) {
 		contentCtx, cancel := historyContentContext(ctx, request.Background)
 		defer cancel()
@@ -102,7 +117,8 @@ func (s *Server) executeHistoryRead(ctx context.Context, request coordinator.Pan
 		if err != nil {
 			return coordinator.PaneReadResult{}, err
 		}
-		return coordinator.PaneReadResult{Read: read, Response: s.classifyRawPane(request.PaneID, string(read.Content), request.Format)}, nil
+		response, _ := s.classifyRawPane(request.PaneID, string(read.Content), request.Format)
+		return coordinator.PaneReadResult{Read: read, Response: response}, nil
 	}
 	token := historyReadToken{paneID: request.PaneID}
 	token.identity = historyIdentity{terminalID: agent.TerminalID, generation: request.Generation}
@@ -119,17 +135,17 @@ func (s *Server) executeHistoryRead(ctx context.Context, request coordinator.Pan
 	var handle *panesize.HistoryRead
 	var geometryErr error
 	captureShape := request.Format == "ansi" && (request.Physical || !request.Resized)
-	if request.Physical && captureShape && s.paneSizeM != nil && s.paneSizeM.Available() && agent.TerminalID != "" {
-		handle, geometryErr = s.paneSizeM.BeginHistoryRead(ctx, request.PaneID, agent.TerminalID)
+	if request.Physical && captureShape && sizer != nil && s.paneSizeM.Available() && agent.TerminalID != "" {
+		handle, geometryErr = sizer.BeginHistoryRead(ctx, request.PaneID, agent.TerminalID)
 		if handle != nil {
 			defer handle.Close()
 		}
 	}
 	var geometryFence panesize.HistoryFence
 	retainedUnsafe := false
-	if !request.Physical {
-		geometryFence = s.paneSizeM.HistoryReadFence(request.PaneID, token.identity.terminalID)
-		retainedUnsafe = s.paneSizeM.HistoryReadUnsafe(request.PaneID, token.identity.terminalID)
+	if !request.Physical && sizer != nil {
+		geometryFence = sizer.HistoryReadFence(request.PaneID, token.identity.terminalID)
+		retainedUnsafe = sizer.HistoryReadUnsafe(request.PaneID, token.identity.terminalID)
 	}
 	if captureShape {
 		s.historyPendingMu.Lock()
@@ -154,8 +170,8 @@ func (s *Server) executeHistoryRead(ctx context.Context, request coordinator.Pan
 	if handle == nil && (errors.Is(geometryErr, panesize.ErrTerminalGone) || errors.Is(geometryErr, panesize.ErrHistoryReadUnsafe)) {
 		terminalCurrent = false
 	}
-	if handle == nil && errors.Is(geometryErr, panesize.ErrHistoryPinPending) && s.paneSizeM != nil &&
-		s.paneSizeM.HistoryTerminalReplaced(request.PaneID, token.identity.terminalID) {
+	if handle == nil && errors.Is(geometryErr, panesize.ErrHistoryPinPending) && sizer != nil &&
+		sizer.HistoryTerminalReplaced(request.PaneID, token.identity.terminalID) {
 		terminalCurrent = false
 	}
 	identityCurrent := terminalCurrent && s.state.Generation(request.PaneID) == token.identity.generation
@@ -166,11 +182,13 @@ func (s *Server) executeHistoryRead(ctx context.Context, request coordinator.Pan
 	stablePolicy := physicalNow == physicalAtStart && revisionNow == token.leaseRevision && request.Physical == physicalAtStart &&
 		s.state.ScrollMetricsRevision(request.PaneID) == scrollMetricsRevision && current != nil && agent.UsesNoScrollbackHistory() == current.UsesNoScrollbackHistory()
 	raw := string(read.Content)
-	layoutHint := question.LayoutHint(raw)
 	response := map[string]any{"content": raw, "format": request.Format}
+	liveDialog := false
 	if !request.Background {
-		response = s.classifyRawPane(request.PaneID, raw, request.Format)
+		response, liveDialog = s.classifyRawPane(request.PaneID, raw, request.Format)
 	}
+	layoutHint := liveDialog || historyDialog(raw, agent.Agent, agent.ProbeEnabled || agent.StrictAttention)
+	attentionOpen := current != nil && (current.ProbePending || current.ScreenAttention == coordinator.ScreenWaiting)
 	result := coordinator.PaneReadResult{Read: read, Response: response,
 		Capture: coordinator.PaneReadCapture{Sequence: token.sequence, TerminalID: token.identity.terminalID, Generation: token.identity.generation}}
 	if (handle != nil && geometryErr != nil) || errors.Is(geometryErr, panesize.ErrHistoryPinPending) {
@@ -178,14 +196,14 @@ func (s *Server) executeHistoryRead(ctx context.Context, request coordinator.Pan
 	}
 	interaction, _ := response["interaction"].(*question.Interaction)
 	eligible := request.Format == "ansi" &&
-		len(read.Content) > 0 && interaction == nil && !layoutHint &&
+		len(read.Content) > 0 && interaction == nil && !layoutHint && !attentionOpen &&
 		identityCurrent && stablePolicy && ctx.Err() == nil && s.state.ContentRevision(request.PaneID) == request.ContentRevision
 	if request.Physical {
 		eligible = eligible && handle != nil && geometryErr == nil && token.geometry.Known && token.geometry.Leased
 	} else {
-		if s.paneSizeM != nil {
-			retainedUnsafe = retainedUnsafe || s.paneSizeM.HistoryReadUnsafe(request.PaneID, token.identity.terminalID)
-			retainedUnsafe = retainedUnsafe || geometryFence != s.paneSizeM.HistoryReadFence(request.PaneID, token.identity.terminalID)
+		if sizer != nil {
+			retainedUnsafe = retainedUnsafe || sizer.HistoryReadUnsafe(request.PaneID, token.identity.terminalID)
+			retainedUnsafe = retainedUnsafe || geometryFence != sizer.HistoryReadFence(request.PaneID, token.identity.terminalID)
 		}
 		eligible = eligible && !request.Resized && !retainedUnsafe
 	}
@@ -196,7 +214,7 @@ func (s *Server) executeHistoryRead(ctx context.Context, request coordinator.Pan
 		snapshotContext.ReadSource = history.SourceRecent
 	}
 	preview := func() {
-		if !captureShape || interaction != nil || !terminalCurrent || len(read.Content) == 0 {
+		if !captureShape || interaction != nil || liveDialog || attentionOpen || !terminalCurrent || len(read.Content) == 0 {
 			return
 		}
 		active, ok := s.historyActive[request.PaneID]
@@ -252,13 +270,30 @@ func (s *Server) executeHistoryRead(ctx context.Context, request coordinator.Pan
 	return result, nil
 }
 
-func (s *Server) classifyRawPane(paneID, content, format string) map[string]any {
-	agent, _ := s.agentInfo(paneID)
-	classification := question.Classify(content, agent)
+// classifyRawPane also reports a live question dialog found for a probe-governed
+// or strict-attention agent.
+func (s *Server) classifyRawPane(paneID, content, format string) (map[string]any, bool) {
+	agent, _ := s.state.Agent(paneID)
+	agentName := ""
+	if agent != nil {
+		agentName = agent.Agent
+	}
+	classification := question.Classify(content, agentName)
+	liveDialog := false
+	if agent != nil && (agent.ProbeGoverned() || agent.StrictAttention) {
+		live, _ := question.ClassifyLive(content, agentName)
+		identity := coordinator.LiveIdentity(live)
+		liveDialog = identity != ""
+		if agent.StrictAttention && !agent.ProbePending && liveDialog && identity == agent.LiveIdentity && live.Kind == agent.AttentionKind {
+			classification = classificationFromAgent(agent)
+		} else if liveDialog || classification.Kind == question.AttentionQuestion || classification.Kind == question.AttentionApproval {
+			classification = unknownPaneClassification()
+		}
+	}
 	response := map[string]any{"content": content, "attention_kind": classification.Kind,
 		"prompt": classification.Prompt, "command": classification.Command, "options": classification.Options,
-		"interaction": classification.Interaction, "question_layout": classification.QuestionLayout, "format": format}
-	return response
+		"interaction": classification.Interaction, "format": format}
+	return response, liveDialog
 }
 
 func (s *Server) captureTerminalHistory(ctx context.Context, paneID string) (string, error) {
@@ -268,9 +303,9 @@ func (s *Server) captureTerminalHistory(ctx context.Context, paneID string) (str
 	if physical {
 		lines = history.PhysicalCaptureLines
 	}
-	request := coordinator.PaneReadRequest{PaneID: paneID, Agent: agent, Generation: s.state.Generation(paneID),
+	request := coordinator.PaneCaptureRequest{PaneID: paneID, Agent: agent, Generation: s.state.Generation(paneID),
 		ContentRevision: s.state.ContentRevision(paneID), Format: "ansi", Lines: lines, Physical: physical, Background: true}
-	result, err := s.executeHistoryRead(ctx, request, func(ctx context.Context, request coordinator.PaneReadRequest) (herdr.PaneRead, error) {
+	result, err := s.executeHistoryRead(ctx, request, func(ctx context.Context, request coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
 		if request.Physical {
 			return s.herdrC.ReadPaneRecent(ctx, paneID, request.Lines, "ansi")
 		}

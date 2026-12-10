@@ -33,6 +33,20 @@ func TestLoadDefaults(t *testing.T) {
 	}
 }
 
+func TestIdleQuestionProbeConfig(t *testing.T) {
+	isolateLoadEnvironment(t)
+	for value, want := range map[string]bool{"": true, "true": true, "1": true, "false": false, "0": false} {
+		t.Setenv("HERDR_RELAY_IDLE_QUESTION_PROBE", value)
+		cfg, err := Load()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cfg.IdleQuestionProbe != want {
+			t.Errorf("idle question probe for %q = %t, want %t", value, cfg.IdleQuestionProbe, want)
+		}
+	}
+}
+
 func TestParseLogLevel(t *testing.T) {
 	for _, test := range []struct {
 		name  string
@@ -147,9 +161,6 @@ func TestLoadIsolatesAllXDGPaths(t *testing.T) {
 	if cfg.CacheDir != filepath.Join(cacheHome, "herdr-mobile-relay") {
 		t.Fatalf("cache dir = %q", cfg.CacheDir)
 	}
-	if cfg.DataHome != dataHome {
-		t.Fatalf("data home = %q, want %q", cfg.DataHome, dataHome)
-	}
 	if cfg.RuntimeDir != filepath.Join(configHome, "herdr-mobile-relay") {
 		t.Fatalf("runtime dir = %q", cfg.RuntimeDir)
 	}
@@ -169,8 +180,8 @@ func TestLoadGatewayDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.GatewayURL != "" {
-		t.Errorf("gateway url = %q, want empty", cfg.GatewayURL)
+	if len(cfg.GatewayURLs) != 0 {
+		t.Errorf("gateway urls = %v, want empty", cfg.GatewayURLs)
 	}
 	if cfg.WebRTCUDPPort != 0 {
 		t.Errorf("webrtc udp port = %d, want 0", cfg.WebRTCUDPPort)
@@ -195,8 +206,8 @@ func TestLoadGatewaySettings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if cfg.GatewayURL != "wss://gw.example.com" {
-		t.Errorf("gateway url = %q, want trailing slash trimmed", cfg.GatewayURL)
+	if !slices.Equal(cfg.GatewayURLs, []string{"wss://gw.example.com"}) {
+		t.Errorf("gateway urls = %v, want trailing slash trimmed", cfg.GatewayURLs)
 	}
 	if cfg.WebRTCUDPPort != 41234 {
 		t.Errorf("webrtc udp port = %d, want 41234", cfg.WebRTCUDPPort)
@@ -241,9 +252,6 @@ func TestLoadParsesOrderedGatewayList(t *testing.T) {
 	want := []string{"wss://a.example.com", "wss://b.example.com"}
 	if !slices.Equal(cfg.GatewayURLs, want) {
 		t.Errorf("gateway urls = %v, want %v", cfg.GatewayURLs, want)
-	}
-	if cfg.GatewayURL != want[0] {
-		t.Errorf("gateway url = %q, want the first list entry %q", cfg.GatewayURL, want[0])
 	}
 }
 
@@ -295,6 +303,14 @@ func TestLoadRejectsInvalidSecondGatewayURL(t *testing.T) {
 func isolateLoadEnvironment(t *testing.T) {
 	t.Helper()
 	root := t.TempDir()
+	t.Setenv("HOME", root)
+	t.Setenv("HERDR_RELAY_BACKEND", "")
+	t.Setenv("HC_SESSION", "")
+	t.Setenv("HC_SOCKET_PATH", "")
+	t.Setenv("HC_SOCKET", "")
+	t.Setenv("REX_SERVER", "")
+	t.Setenv("XDG_RUNTIME_DIR", "")
+	t.Setenv("XDG_STATE_HOME", "")
 	t.Setenv("HERDR_RELAY_HOST", "127.0.0.1")
 	t.Setenv("HERDR_RELAY_PORT", "")
 	t.Setenv("HERDR_RELAY_PLUGIN_PORT", "")
@@ -306,7 +322,6 @@ func isolateLoadEnvironment(t *testing.T) {
 	t.Setenv("HERDR_RELAY_POLL_INTERVAL", "")
 	t.Setenv("HERDR_RELAY_LOG_FORMAT", "")
 	t.Setenv("HERDR_RELAY_LOG_LEVEL", "")
-	t.Setenv("HERDR_RELAY_SERVICE_NAME", "")
 	t.Setenv("HERDR_ALLOWED_ORIGINS", "")
 	t.Setenv("HERDR_GATEWAY_URL", "")
 	t.Setenv("HERDR_GATEWAY_SELECTION", "")

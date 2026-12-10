@@ -40,6 +40,15 @@ low-entropy secret cannot be recovered from the trail; it is likewise absent
 from the activity journal. The file is mode `0600` inside a mode `0700`
 directory and rotates at 5 MiB with three retained rotations.
 
+## Activity journal
+
+`<cache>/activity.jsonl` records what happened, when, and on which pane, agent
+and project, with a label the relay writes itself. Prompts, agent replies,
+questions, approval commands and terminal text stay in the relay's memory and
+are never written to disk, so they are gone after the relay restarts. A finished
+turn then shows its reply again only when the relay can read the agent's own
+transcript.
+
 ## End-to-end encryption
 
 When a relay key is configured, it seeds a one-use bootstrap invitation. The
@@ -84,8 +93,12 @@ can reach the computer through the gateway - as any holder of a direct URL can
 reach a direct relay - but cannot re-arm or redeem the bootstrap. Each
 credential has a reader or controller role. The authoritative protocol catalog
 defaults mutations to controller-only; readers can inspect agents,
-conversations, workspaces, and device state but cannot send input, answer
-approvals, upload, or administer other devices. A reader may manage its own
+conversations, workspace file names, Git status, and device state but cannot
+read workspace file contents or Git diffs, send input, answer approvals,
+upload, or administer other devices. File contents stay controller-only
+because an agent working in the home folder can reach secrets such as the
+relay's own device credentials, which would let a reader sign in as a
+controller. A reader may manage its own
 push delivery and revoke its own credential. Only a controller may register
 the app origin used for notification links. Revocation closes the device's
 live clients, enrollment tickets, and push subscriptions.
@@ -118,8 +131,14 @@ Reused or replaced panes cannot inherit an old attachment.
 Push subscriptions are bound by the server to the authenticated device,
 locale, and platform. Delivery attempts and retry state are persisted; signed
 notification-open references resolve only after startup inventory has
-reconciled them against a current exact target. Notifications never expose an
-approval action.
+reconciled them against a current exact target. A waiting alert can open for
+up to 48 hours after creation, only on its paired device and only while the
+original request and revision are still current. The tap opens the agent with
+the device's existing access; it cannot approve or reply. For waiting alerts
+and their withdrawals, an opaque topic lets the push provider recognize
+messages for the same relay, device, server session, and pane. The topic does
+not contain those identifiers; request details, including the open reference,
+remain encrypted.
 
 ## Device verification
 

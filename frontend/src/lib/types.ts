@@ -1,3 +1,4 @@
+import type { AgentStatusGroup } from './agents';
 import type { TransportKind } from './transports/types';
 
 export type RelayStatus = 'connecting' | 'connected' | 'disconnected';
@@ -36,35 +37,6 @@ export interface ActionReceipt {
   error?: ApiError;
 }
 
-
-export interface DeviceContext {
-  device_id: string;
-  credential_id: string;
-  role: 'reader' | 'controller' | 'bootstrap';
-  locale: string;
-  credential_version: number;
-}
-
-export interface OpaquePage<T> {
-  items: T[];
-  next_cursor?: string;
-  truncated: boolean;
-  generated_at: string;
-}
-
-export interface ActionReceiptMessage {
-  type: 'action_receipt';
-  request_id?: string;
-  receipt: ActionReceipt;
-  detail?: string;
-}
-
-export interface ApiErrorMessage {
-  type: 'error';
-  request_id?: string;
-  error: ApiError;
-  detail?: string;
-}
 
 export type AgentInventoryState = 'starting' | 'ready' | 'error';
 
@@ -281,6 +253,7 @@ export interface Agent {
   agent?: string;
   name?: string;
   status?: string;
+  raw_status?: string;
   session?: string;
   session_name?: string;
   project?: string;
@@ -288,6 +261,8 @@ export interface Agent {
   host?: string;
   updated_at?: number | string;
   last_active_at?: number | string;
+  status_since_at?: number;
+  statusClockGroup?: AgentStatusGroup;
   last_seen_at?: number | string;
   activity_seq?: number | string;
   pane_revision?: number;
@@ -296,9 +271,9 @@ export interface Agent {
   approval_fingerprint?: string;
   options?: string[];
   interaction?: QuestionInteraction | null;
-  question_layout?: boolean;
   event_id?: string;
   attention_kind?: AttentionKind;
+  screen_attention?: 'waiting' | 'cleared';
   attention_capable?: boolean;
   server_session_id?: string;
   terminal_id?: string;
@@ -334,6 +309,15 @@ export interface Activity {
   activity_key: string;
 }
 
+export interface ConversationEditDiff {
+  kind: 'edit' | 'write';
+  path: string;
+  added: number;
+  removed: number;
+  text: string;
+  truncated: boolean;
+}
+
 export interface ConversationTool {
   id?: string;
   name: string;
@@ -343,6 +327,7 @@ export interface ConversationTool {
   output?: string;
   error?: boolean;
   truncated?: boolean;
+  diff?: ConversationEditDiff;
 }
 
 export interface ConversationEntry {
@@ -467,6 +452,7 @@ export interface HerdrFeatureStatus {
 }
 
 export interface HerdrStatus {
+  product: 'rex' | 'herdr';
   installed_client_version: string;
   server_version: string;
   server_protocol: number;
@@ -549,7 +535,6 @@ export type RelayUpdateState =
   | 'restarting'
   | 'succeeded'
   | 'failed'
-  | 'rolled_back'
   | 'unsupported';
 
 export interface RelayUpdateStatus {
@@ -563,7 +548,6 @@ export interface RelayUpdateStatus {
   upstream_revision: string;
   checked_at: number;
   can_install: boolean;
-  mode: string;
   reason: string;
   error: string;
 }
@@ -591,11 +575,7 @@ export interface AppUpdateStatus {
   deployedVersion: string;
   deployedAssets: number;
   deployedBuild?: string;
-  deployedEntry?: string;
-  deployedScript?: string;
-  deployedStyle?: string;
   upstreamVersion: string;
-  upstreamAssets: number;
   checkedAt: number;
   error: string;
 }
@@ -613,9 +593,6 @@ export interface CommandResult {
 export interface NotificationTarget {
   pane_id: string;
   host: string;
-  action: 'approve' | 'deny' | '';
-  index: number | null;
-  total: number | null;
   notification_id: string;
 }
 

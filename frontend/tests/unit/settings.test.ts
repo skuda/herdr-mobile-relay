@@ -15,9 +15,10 @@ import { currentView, navigate } from '$lib/router';
 import { relayStore } from '$lib/store';
 import type { RelayTransport, TransportHandlers, TransportStatus, TransportStatusDetail } from '$lib/transports';
 import type { RelayConfig } from '$lib/types';
-import { appUpdateStatus, clearUpdateProgress, MANAGED_UPDATE_COMMAND } from '$lib/updates';
+import { appUpdateStatus, clearUpdateProgress } from '$lib/updates';
 import { guardReload } from '$lib/reload-guard';
 import { defaultAgentView, paneAgentViewOverrides, readTerminalResizeSession, setTerminalResizeSession } from '$lib/preferences';
+import { MockWebSocket, connectRelay } from '../support/relay';
 
 type TransportFactory = (relay: RelayConfig, handlers: TransportHandlers) => RelayTransport;
 
@@ -33,32 +34,17 @@ vi.mock('$lib/transports', async (importOriginal) => {
   };
 });
 
-class MockWebSocket {
-  static OPEN = 1;
-  static instances: MockWebSocket[] = [];
-  readyState = 0;
-  onopen: (() => void) | null = null;
-  onclose: (() => void) | null = null;
-  onerror: (() => void) | null = null;
-  onmessage: ((event: { data: string }) => void) | null = null;
-  sent: string[] = [];
-
-  constructor(readonly url: string) {
-    MockWebSocket.instances.push(this);
-  }
-
-  send(payload: string) { this.sent.push(payload); }
-  close() { this.readyState = 3; }
-  open() {
-    this.readyState = MockWebSocket.OPEN;
-    this.onopen?.();
-  }
-  server(message: unknown) {
-    this.onmessage?.({ data: JSON.stringify(message) });
-  }
-}
-
 describe('settings relay status', () => {
+  it('offers QR scanning above the manual form with and without relays', async () => {
+    render(SettingsView);
+    const scan = screen.getByRole('button', { name: 'Scan QR Code' });
+    expect(scan).toBeVisible();
+    expect(scan.nextElementSibling).toBe(screen.getByLabelText('Relay Name').closest('form'));
+    relayStore.relayConfigs.set([]);
+    expect(await screen.findByText('No relays configured.')).toBeVisible();
+    expect(scan).toBeVisible();
+  });
+
   it('exposes Pi Integration per connected relay with reader access kept read-only', async () => {
     const credential = vi.spyOn(relayStore, 'deviceCredential').mockReturnValue({ role: 'reader', deviceId: 'device' } as never);
     const send = vi.spyOn(relayStore, 'sendCommand').mockResolvedValue({ type: 'command_result', request_id: 'pi-setting', ok: true,
@@ -66,8 +52,7 @@ describe('settings relay status', () => {
     try {
       render(SettingsView);
       const socket = MockWebSocket.instances[0];
-      socket.open();
-      socket.server({ type: 'push_config', protocol: 3, capabilities: ['pi_integration'], inventory: { state: 'ready' } });
+      connectRelay({ capabilities: ['pi_integration'] }, socket);
       const toggle = await screen.findByRole('switch', { name: 'Pi Integration' });
       await waitFor(() => expect(toggle).toBeChecked());
       expect(toggle).toBeDisabled();
@@ -82,12 +67,11 @@ describe('settings relay status', () => {
     try {
       render(SettingsView);
       const socket = MockWebSocket.instances[0];
-      socket.open();
-      socket.server({ type: 'push_config', protocol: 3, capabilities: ['pi_integration'], inventory: { state: 'ready' } });
+      connectRelay({ capabilities: ['pi_integration'] }, socket);
       const toggle = await screen.findByRole('switch', { name: 'Pi Integration' });
       await waitFor(() => expect(toggle).toBeChecked());
-      socket.server({ type: 'agents', agents: [] });
-      socket.server({ type: 'inventory_status', state: 'ready' });
+      socket.message({ type: 'agents', agents: [] });
+      socket.message({ type: 'inventory_status', state: 'ready' });
       await new Promise((resolve) => setTimeout(resolve, 0));
       expect(toggle).toBeChecked();
       expect(screen.getByText('/synthetic/agent: up to date')).toBeInTheDocument();
@@ -115,7 +99,6 @@ describe('settings relay status', () => {
       deployedVersion: APP_VERSION,
       deployedAssets: APP_ASSET_VERSION,
       upstreamVersion: APP_VERSION,
-      upstreamAssets: APP_ASSET_VERSION,
       checkedAt: 123,
       error: '',
     });
@@ -149,11 +132,22 @@ describe('settings relay status', () => {
     try {
       render(SettingsView);
       expect(screen.getByText(/Waiting for the Home Screen app/)).toBeInTheDocument();
+      const search = screen.getByRole('searchbox', { name: 'Search settings' });
+      await user.type(search, 'Pair this browser instead');
       await user.click(screen.getByRole('button', { name: 'Pair this browser instead' }));
+      await waitFor(() => expect(screen.getByRole('button', { name: 'Confirm' }).closest('.settings-filtered')).toBeNull());
       expect(pair).not.toHaveBeenCalled();
       expect(screen.getByText(/This browser becomes its own device/)).toHaveAttribute('role', 'alert');
       expect(screen.getByText(/This browser becomes its own device/)).toHaveTextContent(/Safari may clear this site's storage/);
       expect(screen.getByRole('button', { name: 'Cancel' })).toHaveFocus();
+      await user.clear(search);
+      await user.type(search, 'unrelated setting');
+      expect(await screen.findByText('No settings match.')).toHaveAttribute('role', 'status');
+      for (const name of ['Confirm', 'Cancel']) {
+        expect(screen.getByRole('button', { name }).closest('.settings-filtered')).toBeNull();
+      }
+      await user.clear(search);
+      await user.type(search, 'Pair this browser instead');
       await user.click(screen.getByRole('button', { name: 'Cancel' }));
       expect(pair).not.toHaveBeenCalled();
       expect(screen.getByRole('button', { name: 'Pair this browser instead' })).toHaveFocus();
@@ -179,18 +173,33 @@ describe('settings relay status', () => {
 
     socket.open();
     relayStore.setPushStatus(get(relayStore.relayConfigs)[0].id, 'sent');
-    await waitFor(() => expect(screen.getByRole('img', { name: 'Fedora relay connected' })).toBeInTheDocument());
+    expect(await screen.findByText('Loading Herdr agent inventory…')).toHaveAttribute('role', 'status');
     expect(screen.getByText('Push: syncing…')).toBeInTheDocument();
 
-    socket.server({ type: 'push_subscribed', ok: true });
+    socket.message({ type: 'push_subscribed', ok: true });
     await waitFor(() => expect(screen.getByText('Push: synced')).toBeInTheDocument());
+  });
+
+  it('names Rex in server and inventory status without Herdr advice', async () => {
+    render(SettingsView);
+    const socket = MockWebSocket.instances[0];
+    socket.open();
+    const status = { product: 'rex', features: { ordinary_json: { state: 'unknown', reason: 'timeout' } } };
+    socket.message({ type: 'push_config', protocol: 3, herdr_status: status, inventory: { state: 'starting' } });
+    expect(await screen.findByText('Rex server: unknown')).toBeVisible();
+    expect(screen.getByText('Loading Rex agent inventory…')).toBeVisible();
+    socket.message({ type: 'herdr_status', status: { ...status, generation: 1, server_version: '0.1.0-preview.25' } });
+    socket.message({ type: 'inventory_status', state: 'error' });
+    expect(await screen.findByText('Rex server: 0.1.0-preview.25')).toBeVisible();
+    expect(screen.getByText('Rex agent inventory unavailable.')).toBeVisible();
+    expect(screen.queryByText(/Herdr client:|Herdr server:|Herdr 0.9.0 recommended|Herdr API:/)).not.toBeInTheDocument();
   });
 
   it('shows installed client and running server compatibility separately', async () => {
     render(SettingsView);
     const socket = MockWebSocket.instances[0];
     socket.open();
-    socket.server({
+    socket.message({
       type: 'push_config',
       protocol: 3,
       capabilities: ['workspace_management'],
@@ -222,7 +231,7 @@ describe('settings relay status', () => {
     render(SettingsView);
     const socket = MockWebSocket.instances[0];
     socket.open();
-    socket.server({
+    socket.message({
       type: 'push_config',
       protocol: 3,
       capabilities: [],
@@ -244,7 +253,7 @@ describe('settings relay status', () => {
 
     // A real read failure must appear without remounting Settings, and a later
     // successful observation must remove it rather than leave a stale warning.
-    socket.server({
+    socket.message({
       type: 'herdr_status',
       status: {
         server_version: '0.9.0',
@@ -256,7 +265,7 @@ describe('settings relay status', () => {
       },
     });
     expect(await screen.findByText('Terminal reads: Could not check')).toBeInTheDocument();
-    socket.server({
+    socket.message({
       type: 'herdr_status',
       status: {
         server_version: '0.9.0',
@@ -281,7 +290,7 @@ describe('settings relay status', () => {
       render(SettingsView);
       const socket = MockWebSocket.instances[0];
       socket.open();
-      socket.server({
+      socket.message({
         type: 'push_config',
         protocol: 3,
         capabilities: [],
@@ -373,7 +382,7 @@ describe('settings relay status', () => {
     render(SettingsView);
     const socket = MockWebSocket.instances[0];
     socket.open();
-    socket.server({
+    socket.message({
       type: 'push_config',
       protocol: 3,
       release_version: '0.15.0',
@@ -390,12 +399,12 @@ describe('settings relay status', () => {
     });
 
     expect(await screen.findByText('Gateway: 0.15.0 · Latest: 0.16.0')).toBeInTheDocument();
-    socket.server({
+    socket.message({
       type: 'update_status',
       update: { state: 'current', upstream_version: '0.14.0' },
     });
     expect(await screen.findByText('Gateway: 0.15.0 · Latest: 0.16.0')).toBeInTheDocument();
-    socket.server({
+    socket.message({
       type: 'push_config',
       protocol: 3,
       release_version: '0.17.0',
@@ -417,7 +426,7 @@ describe('settings relay status', () => {
     render(SettingsView);
     const socket = MockWebSocket.instances[0];
     socket.open();
-    socket.server({
+    socket.message({
       type: 'push_config',
       protocol: 3,
       release_version: '0.6.0',
@@ -434,47 +443,8 @@ describe('settings relay status', () => {
     expect(dialog).toHaveTextContent('preserves the configuration used by an existing stable service');
     expect(dialog).toHaveTextContent('Prefer to keep using a source checkout?');
     expect(screen.queryByText(/assets \d+/i)).not.toBeInTheDocument();
-    expect(screen.getAllByRole('heading', { level: 3 }).at(-1)).toHaveTextContent('About');
+    expect(screen.getAllByRole('heading', { level: 3 }).at(-1)).toHaveTextContent('Updates');
   });
-  it('routes a legacy app deployment owner to Update Help before scheduling', async () => {
-    const user = userEvent.setup();
-    render(SettingsView);
-    const socket = MockWebSocket.instances[0];
-    socket.open();
-    socket.server({
-      type: 'push_config',
-      protocol: 3,
-      release_version: '0.13.2',
-      capabilities: ['self_update', 'app_deploy'],
-      agent_profiles: [],
-      update: {
-        state: 'available',
-        current_version: '0.13.2',
-        available_version: APP_VERSION,
-        available_revision: 'f'.repeat(12),
-        target_revision: 'f'.repeat(40),
-        can_install: true,
-      },
-      app_deploy: {
-        configured: true,
-        origin: location.origin,
-        project: 'herdr-app',
-        branch: 'main',
-        revision: 'abc1234',
-        state: 'idle',
-      },
-    });
-
-    expect(await screen.findByText('Manual update required')).toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: 'Check Fedora for updates' })).not.toBeInTheDocument();
-    await user.click(screen.getByRole('button', { name: 'How to update Fedora' }));
-    const dialog = screen.getByRole('dialog', { name: 'Update Fedora' });
-    expect(dialog).toHaveTextContent('one-time Terminal update before phone-driven updates can continue');
-    expect(dialog).toHaveTextContent(MANAGED_UPDATE_COMMAND);
-    expect(socket.sent.map((payload) => JSON.parse(payload)).some((message) => message.type === 'install_update')).toBe(false);
-  });
-
-
   it('requires confirmation before removing a relay', async () => {
     const user = userEvent.setup();
     render(SettingsView);
@@ -599,7 +569,7 @@ describe('settings relay status', () => {
     expect(height).toBeDisabled();
     const socket = MockWebSocket.instances.at(-1)!;
     socket.open();
-    socket.server({
+    socket.message({
       type: 'push_config', protocol: 3, host: 'fedora', agent_profiles: [],
       capabilities: ['pane_size_opt_in', 'pane_size_opt_in_rows'],
     });
@@ -622,14 +592,43 @@ describe('settings relay status', () => {
     await user.click(resize);
   });
 
+  it('keeps the selected relay and device visible when filtering notification controls', async () => {
+    const user = userEvent.setup();
+    localStorage.setItem(PUSH_ENABLED_KEY, 'true');
+    relayStore.addRelay({ label: 'Mac', url: 'ws://127.0.0.1:8872', token: '' });
+    const [, mac] = get(relayStore.relayConfigs);
+    const credential = vi.spyOn(relayStore, 'deviceCredential').mockImplementation(id => ({
+      role: 'controller', deviceId: `device-${id}`,
+    }) as never);
+    const send = vi.spyOn(relayStore, 'sendCommand').mockResolvedValue({ type: 'command_result', request_id: 'policy', ok: true });
+    try {
+      render(SettingsView);
+      const scope = await screen.findByLabelText('Relay and device');
+      const option = within(scope).getByRole('option', { name: /^Mac —/ });
+      await user.selectOptions(scope, option);
+      const search = screen.getByRole('searchbox', { name: 'Search settings' });
+      await user.type(search, option.textContent!.trim());
+      await waitFor(() => expect(screen.getByText('No settings match.')).toBeVisible());
+      await user.clear(search);
+      await user.type(search, 'Questions');
+      expect(scope.closest('.settings-filtered')).toBeNull();
+      expect(scope).toHaveValue((option as HTMLOptionElement).value);
+      expect(screen.getByRole('switch', { name: 'Approval needed' })).toHaveClass('settings-filtered');
+      await user.click(screen.getByRole('switch', { name: 'Questions' }));
+      expect(send).toHaveBeenCalledWith(mac.id, expect.objectContaining({
+        type: 'push_policy_set', policy: expect.objectContaining({ categories: expect.objectContaining({ question: false }) }),
+      }));
+    } finally { credential.mockRestore(); send.mockRestore(); }
+  });
+
   it('keeps notification controls out of the way until push delivery is enabled', async () => {
     const user = userEvent.setup();
     localStorage.setItem(PUSH_ENABLED_KEY, 'false');
     render(SettingsView);
     const socket = MockWebSocket.instances[0];
     socket.open();
-    await waitFor(() => expect(screen.getByRole('img', { name: 'Fedora relay connected' })).toBeInTheDocument());
-    socket.server({ type: 'push_config', protocol: 3, version: 'abc1234', vapid_public_key: 'test-key' });
+    expect(await screen.findByText('Loading Herdr agent inventory…')).toHaveAttribute('role', 'status');
+    socket.message({ type: 'push_config', protocol: 3, version: 'abc1234', vapid_public_key: 'test-key' });
 
     // One Notifications section owns the switch; categories, delays, and
     // delivery tests do nothing without a subscription, so they stay hidden.
@@ -649,7 +648,7 @@ describe('settings relay status', () => {
     render(SettingsView);
     const socket = MockWebSocket.instances[0];
     socket.open();
-    socket.server({
+    socket.message({
       type: 'push_config',
       protocol: 3,
       release_version: '0.7.0',
@@ -679,7 +678,7 @@ describe('settings relay status', () => {
       expected_version: '0.8.0',
       expected_revision: 'f'.repeat(40),
     });
-    socket.server({
+    socket.message({
       type: 'command_result',
       request_id: command.request_id,
       ok: true,
@@ -697,7 +696,6 @@ describe('settings relay status', () => {
       deployedVersion: APP_VERSION,
       deployedAssets: APP_ASSET_VERSION + 1,
       upstreamVersion: APP_VERSION,
-      upstreamAssets: APP_ASSET_VERSION + 1,
       checkedAt: 123,
       error: '',
     });
@@ -721,6 +719,21 @@ describe('settings relay status', () => {
     }
   });
 
+  it('offers a relay update when the relay itself serves the app', async () => {
+    vi.stubGlobal('location', { origin: 'http://127.0.0.1:8871' });
+    appUpdateStatus.update((status) => ({ ...status, state: 'deployment-required', upstreamVersion: '9.0.0' }));
+    render(SettingsView);
+    connectRelay({
+      release_version: '8.0.0',
+      capabilities: ['self_update'],
+      update: {
+        state: 'available', current_version: '8.0.0', available_version: '9.0.0',
+        target_revision: 'f'.repeat(40), can_install: true,
+      },
+    }, MockWebSocket.instances[0]);
+    expect(await screen.findByRole('button', { name: 'Update Relays' })).toBeEnabled();
+  });
+
   it('confirms a separate app deployment through its authorized relay', async () => {
     const user = userEvent.setup();
     appUpdateStatus.set({
@@ -730,14 +743,13 @@ describe('settings relay status', () => {
       deployedVersion: APP_VERSION,
       deployedAssets: APP_ASSET_VERSION,
       upstreamVersion: '9.0.0',
-      upstreamAssets: 999,
       checkedAt: 123,
       error: '',
     });
     render(SettingsView);
     const socket = MockWebSocket.instances[0];
     socket.open();
-    socket.server({
+    socket.message({
       type: 'push_config',
       protocol: 3,
       release_version: '9.0.0',
@@ -766,7 +778,7 @@ describe('settings relay status', () => {
       expected_revision: 'f'.repeat(40),
       expected_origin: location.origin,
     });
-    socket.server({
+    socket.message({
       type: 'command_result',
       request_id: command.request_id,
       ok: true,
@@ -786,7 +798,7 @@ describe('settings relay status', () => {
     const publishing = /Publishing v9\.0\.0 from Fedora and waiting for this app origin to update\. This can take up to two minutes\./;
     expect(await screen.findByText(publishing)).toBeInTheDocument();
 
-    socket.server({
+    socket.message({
       type: 'app_deploy_status',
       app_deploy: {
         configured: true,
@@ -809,14 +821,13 @@ describe('settings relay status', () => {
       deployedVersion: APP_VERSION,
       deployedAssets: APP_ASSET_VERSION,
       upstreamVersion: '9.0.0',
-      upstreamAssets: 999,
       checkedAt: 123,
       error: '',
     });
     render(SettingsView);
     const socket = MockWebSocket.instances[0];
     socket.open();
-    socket.server({
+    socket.message({
       type: 'push_config',
       protocol: 3,
       release_version: '8.0.0',

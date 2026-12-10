@@ -12,11 +12,11 @@ if [ "${HERDR_TAILSCALE_FULL_UNINSTALL:-}" != 1 ]; then
     refuse_if_tailscale_selected "${HERDR_RELAY_ENV:-${SERVICE_ENV:-$(relay_env_file "$SCRIPT_DIR")}}" || exit 1
 fi
 
-LABELS=("herdr-mobile-relay.service" "herdr-remote.service")
+LABELS=("$RELAY_SYSTEMD_LABEL")
 
 for label in "${LABELS[@]}"; do
     systemctl --user disable --now "$label" >/dev/null 2>&1 || true
-    rm -f "$HOME/.config/systemd/user/$label"
+    rm -f "$(relay_service_file)"
 done
 systemctl --user daemon-reload
 

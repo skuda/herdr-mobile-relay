@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/svelte';
 import userEvent from '@testing-library/user-event';
+import { get } from 'svelte/store';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import ConversationHistory from '$components/ConversationHistory.svelte';
 import ManageDialog from '$components/ManageDialog.svelte';
@@ -13,21 +14,13 @@ import {
 import { currentView } from '$lib/router';
 import { relayStore } from '$lib/store';
 import type { Agent, ConversationPage } from '$lib/types';
+import { makeAgent } from '../support/relay';
 
 function agent(relayId = 'fedora', rawPaneId = 'pane-1', terminalId = 'terminal-1'): Agent {
-  return {
-    relay_id: relayId,
-    relay_label: relayId,
-    raw_pane_id: rawPaneId,
-    pane_id: `${relayId}::${rawPaneId}`,
-    server_session_id: 'primary',
-    terminal_id: terminalId,
-    generation: 1,
-    agent_session_id: 'session-1',
-    agent: 'codex',
-    project: `${relayId} project`,
-    status: 'working',
-  };
+  return makeAgent({
+    relay_id: relayId, relay_label: relayId, raw_pane_id: rawPaneId, terminal_id: terminalId,
+    project: `${relayId} project`, status: 'working',
+  });
 }
 
 function page(overrides: Partial<ConversationPage> = {}): ConversationPage {
@@ -43,6 +36,7 @@ function page(overrides: Partial<ConversationPage> = {}): ConversationPage {
 
 describe('agent view controls and conversation loading hook', () => {
   beforeEach(() => {
+    relayStore.connections.set(new Map([['fedora', { capabilities: ['tab_rename', 'agent_launch'] } as never]]));
     localStorage.clear();
     defaultAgentView.set('terminal');
     paneAgentViewOverrides.set({});
@@ -102,6 +96,35 @@ describe('agent view controls and conversation loading hook', () => {
     expect(screen.getByRole('combobox', { name: 'Default View' })).toHaveValue('default');
   });
 
+  it('opens the replacement when the agent disappears while clear is pending', async () => {
+    const user = userEvent.setup();
+    const current = { ...agent(), cwd: '/project' };
+    const replacement = agent('fedora', 'pane-2', 'terminal-2');
+    let resolveClear!: (value: Awaited<ReturnType<typeof relayStore.sendToAgent>>) => void;
+    const send = vi.spyOn(relayStore, 'sendToAgent').mockImplementationOnce(() => new Promise((resolve) => {
+      resolveClear = resolve;
+    }));
+    const wait = vi.spyOn(relayStore, 'waitForAgent').mockResolvedValue(replacement);
+    const toast = vi.spyOn(relayStore, 'showToast').mockImplementation(() => {});
+    const view = render(ManageDialog, { open: true, agent: current });
+
+    await user.click(screen.getByRole('button', { name: 'Clear Agent' }));
+    await user.click(screen.getByRole('button', { name: 'Confirm Clear' }));
+    expect(send).toHaveBeenCalledWith(current, { type: 'agent_clear' }, 45_000);
+    await view.rerender({ open: true, agent: null });
+    resolveClear({
+      type: 'command_result', request_id: 'clear-1', ok: true,
+      data: { pane_id: 'pane-2', name: 'replacement' },
+    });
+
+    await waitFor(() => expect(wait).toHaveBeenCalledWith('fedora', {
+      rawPaneId: 'pane-2', name: 'replacement', cwd: '/project',
+    }));
+    await waitFor(() => expect(get(currentView)).toMatchObject({ view: 'terminal', paneId: replacement.pane_id }));
+    expect(toast).toHaveBeenCalledExactlyOnceWith('Agent cleared.', false);
+    expect(screen.queryByRole('dialog', { name: 'Manage Agent' })).not.toBeInTheDocument();
+  });
+
   it('allows readers to change only the local preference', async () => {
     const user = userEvent.setup();
     render(ManageDialog, { open: true, agent: agent(), readOnly: true });
@@ -145,18 +168,16 @@ describe('agent view controls and conversation loading hook', () => {
       { id: 'tool', timestamp: '', role: 'assistant', text: '', tools: [{ id: 'call', name: 'Default tool' }] },
     ] }));
     const view = render(ConversationHistory, { agent: agent() });
-    const full = screen.getByRole('button', { name: 'Full history' });
-    await waitFor(() => expect(full).toHaveAttribute('aria-pressed', String(saved === 'activity')));
+    await waitFor(() => expect(view.component.getTools().mode).toBe(saved === 'activity' ? 'activity' : 'conversation'));
     if (saved === 'activity') expect(await screen.findByText('Default tool')).toBeVisible();
     else expect(screen.queryByText('Default tool')).not.toBeInTheDocument();
     expect(relayStore.getConversationHistory).toHaveBeenCalledTimes(1);
-    const user = userEvent.setup();
-    await user.click(screen.getByRole('button', { name: 'Conversation' }));
+    view.component.setMode('conversation');
     expect(localStorage.getItem('herdr-conversation-view')).toBe('conversation');
     view.unmount();
-    render(ConversationHistory, { agent: agent() });
-    await waitFor(() => expect(screen.getByRole('button', { name: 'Conversation' })).toHaveAttribute('aria-pressed', 'true'));
-    await user.click(screen.getByRole('button', { name: 'Full history' }));
+    const reopened = render(ConversationHistory, { agent: agent() });
+    await waitFor(() => expect(reopened.component.getTools().mode).toBe('conversation'));
+    reopened.component.setMode('activity');
     expect(localStorage.getItem('herdr-conversation-view')).toBe('activity');
   });
 

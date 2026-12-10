@@ -34,20 +34,37 @@ var semanticBaseKeys = map[string]string{
 	"right":     "Right",
 }
 
-var supportedInputModifiers = map[string]string{
-	"ctrl":  "ctrl",
-	"alt":   "alt",
-	"shift": "shift",
-}
+const (
+	ShiftModifier = 1 << iota
+	AltModifier
+	CtrlModifier
+)
 
-// SemanticInputKeys returns the exact unmodified key names advertised to
-// clients. Modifiers may be prepended in ctrl, alt, shift order.
-func SemanticInputKeys() []string {
-	keys := []string{"Enter", "Esc", "Tab", "Backspace", "Up", "Down", "Left", "Right"}
-	for number := 1; number <= 24; number++ {
-		keys = append(keys, fmt.Sprintf("F%d", number))
+func ParseTerminalChord(key string) (string, int, bool) {
+	parts := strings.Split(key, "+")
+	base := parts[len(parts)-1]
+	if base == "" {
+		return "", 0, false
 	}
-	return keys
+	var modifiers int
+	for _, part := range parts[:len(parts)-1] {
+		var bit int
+		switch strings.ToLower(part) {
+		case "shift":
+			bit = ShiftModifier
+		case "alt":
+			bit = AltModifier
+		case "ctrl":
+			bit = CtrlModifier
+		default:
+			return "", 0, false
+		}
+		if modifiers&bit != 0 {
+			return "", 0, false
+		}
+		modifiers |= bit
+	}
+	return base, modifiers, true
 }
 
 func ValidatePaneInput(input PaneInput) (PaneInput, error) {
@@ -73,24 +90,13 @@ func normalizePaneInput(input PaneInput) (PaneInput, error) {
 }
 
 func normalizeSemanticInputKey(value string) (string, error) {
-	if value == "" || strings.TrimSpace(value) != value {
-		return "", ErrUnsupportedInputKey
-	}
-	parts := strings.Split(value, "+")
-	if len(parts) == 0 || len(parts) > 4 {
-		return "", ErrUnsupportedInputKey
-	}
-	modifiers := make(map[string]bool, len(parts)-1)
-	for _, part := range parts[:len(parts)-1] {
-		modifier, ok := supportedInputModifiers[strings.ToLower(part)]
-		if !ok || modifiers[modifier] {
-			return "", ErrUnsupportedInputKey
-		}
-		modifiers[modifier] = true
-	}
-	base, ok := semanticBaseKeys[strings.ToLower(parts[len(parts)-1])]
+	key, modifiers, ok := ParseTerminalChord(value)
 	if !ok {
-		lower := strings.ToLower(parts[len(parts)-1])
+		return "", ErrUnsupportedInputKey
+	}
+	lower := strings.ToLower(key)
+	base, ok := semanticBaseKeys[lower]
+	if !ok {
 		if len(lower) < 2 || lower[0] != 'f' {
 			return "", ErrUnsupportedInputKey
 		}
@@ -100,14 +106,17 @@ func normalizeSemanticInputKey(value string) (string, error) {
 		}
 		base = fmt.Sprintf("F%d", number)
 	}
-	ordered := make([]string, 0, len(modifiers)+1)
-	for _, modifier := range []string{"ctrl", "alt", "shift"} {
-		if modifiers[modifier] {
-			ordered = append(ordered, modifier)
-		}
+	var prefix string
+	if modifiers&CtrlModifier != 0 {
+		prefix += "ctrl+"
 	}
-	ordered = append(ordered, base)
-	return strings.Join(ordered, "+"), nil
+	if modifiers&AltModifier != 0 {
+		prefix += "alt+"
+	}
+	if modifiers&ShiftModifier != 0 {
+		prefix += "shift+"
+	}
+	return prefix + base, nil
 }
 
 // SendInput dispatches exactly one official pane.send_input request. It does
@@ -128,23 +137,11 @@ func (c *Client) SendInput(ctx context.Context, paneID string, input PaneInput) 
 		params["keys"] = normalized.Keys
 	}
 
-	api := c.api
-	api.mu.Lock()
-	defer api.mu.Unlock()
-	_ = api.closeLocked()
-	if err := api.connect(ctx); err != nil {
-		return errors.Join(ErrNotStarted, err)
+	err = c.api.requestResult(ctx, "pane.send_input", params, "ok", nil)
+	var cliErr *CLIError
+	// Herdr types the text before it validates the keys, so even a refusal may have applied.
+	if errors.As(err, &cliErr) {
+		return errors.Join(ErrDispatchedUnknown, err)
 	}
-	response, wrote, err := api.requestConnected(ctx, "pane.send_input", params)
-	_ = api.closeLocked()
-	if err != nil {
-		if wrote {
-			return errors.Join(ErrDispatchedUnknown, err)
-		}
-		return errors.Join(ErrNotStarted, err)
-	}
-	if response.Result.Type != "ok" {
-		return errors.Join(ErrDispatchedUnknown, fmt.Errorf("Herdr socket API returned %q for pane.send_input", response.Result.Type))
-	}
-	return nil
+	return err
 }

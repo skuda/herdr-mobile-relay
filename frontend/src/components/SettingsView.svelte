@@ -1,9 +1,16 @@
 <script lang="ts">
+  import { productName } from '$lib/wire-normalizers';
+  import SettingsSearch from '$components/SettingsSearch.svelte';
+  import { settingsUpdateLabel } from '$lib/update-reload';
+  import { copyText } from '$lib/clipboard';
   import { onMount } from 'svelte';
   import DeviceSettings from '$components/DeviceSettings.svelte';
   import PiIntegration from '$components/PiIntegration.svelte';
   import NotificationSettings from '$components/NotificationSettings.svelte';
   import PairDeferredRelay from '$components/PairDeferredRelay.svelte';
+  import ScanSetupCode from '$components/ScanSetupCode.svelte';
+  import StatusMark from '$components/StatusMark.svelte';
+  import { connectionMarks, relayStatusMark } from '$lib/status-marks';
   import AppDialog from '$components/ui/AppDialog.svelte';
   import AppSwitch from '$components/ui/AppSwitch.svelte';
   import Button from '$components/ui/Button.svelte';
@@ -18,6 +25,7 @@
     HOME_LAYOUTS,
     HOME_LAYOUT_LABELS,
     INTERFACE_SIZES,
+    runningAsInstalledApp,
     TERMINAL_HISTORY_OPTIONS,
     TERMINAL_REFRESH_LABELS,
     TERMINAL_REFRESH_OPTIONS,
@@ -59,7 +67,7 @@
     terminalRefreshInterval,
     theme,
   } from '$lib/preferences';
-  import { relayVersionMeta, shortRevision } from '$lib/protocol';
+  import { relayVersionMeta } from '$lib/protocol';
   import {
     notificationsSupported,
     pushPreferences,
@@ -91,10 +99,16 @@
     beginUpdateProgress,
     checkAppUpdate,
     MANAGED_UPDATE_COMMAND,
+    ownerUpdateReady,
     relayNeedsManualBootstrap,
+    relayServesCurrentOrigin,
+    relayUpdateMeta,
+    relayUpdateRunning,
     queueUpdateProgressForReload,
     reloadApp,
+    safeUpdateAction,
     setUpdateProgressError,
+    type SafeUpdateAction,
   } from '$lib/updates';
   import type { AppUpdateStatus, RelayConfig, RelayConnectionView, RelaySpeechVoice } from '$lib/types';
 
@@ -106,7 +120,6 @@
       'pane.read': 'Terminal reads',
       'tab.move': 'Tab reorder',
       'client_shell.endpoint': 'Client endpoint',
-      direct_terminal: 'Direct terminal',
     };
     return Object.entries(features || {})
       .filter(([, feature]) => {
@@ -129,22 +142,6 @@
   const APP_DEPLOY_SETUP_COMMAND = 'herdr plugin action invoke configure-app-deploy --plugin herdr-mobile-relay.events';
 
 
-  type SafeUpdateAction =
-    | {
-      kind: 'deploy_app' | 'install_relay';
-      relayId: string;
-      targetVersion: string;
-      appRelayId: string;
-      phoneAppRequired: boolean;
-      phoneTarget: { version: string; assets: number; build: string } | null;
-      description: string;
-    }
-    | {
-      kind: 'reload_app';
-      targetVersion: string;
-      phoneTarget: { version: string; assets: number; build: string } | null;
-      description: string;
-    };
   let { readOnlyRelayIds = new Set<string>() }: { readOnlyRelayIds?: Set<string> } = $props();
 
   const relays = relayStore.relayConfigs;
@@ -155,16 +152,10 @@
   const pushPolicies = relayStore.pushPolicies;
   const pushTests = relayStore.pushTests;
   const appUpdate = appUpdateStatus;
-  function appPhoneTarget(version: string) {
-    return {
-      version,
-      assets: $appUpdate.deployedVersion === version ? $appUpdate.deployedAssets : 0,
-      build: $appUpdate.deployedVersion === version ? ($appUpdate.deployedBuild || '') : '',
-    };
-  }
   let previousAppUpdate = $state<AppUpdateStatus | null>(null);
   let checkingUpdates = $state(false);
   const appUpdateChecking = $derived(checkingUpdates || $appUpdate.state === 'checking');
+  let searchRoot = $state<HTMLElement>();
   const appUpdateForLayout = $derived(
     appUpdateChecking && previousAppUpdate ? previousAppUpdate : $appUpdate,
   );
@@ -212,8 +203,10 @@
   const heightLeaseSupported = $derived([...$connections.values()].some((connection) =>
     connection.status === 'connected' && connection.capabilities.includes('pane_size_opt_in_rows')));
   const degradedCount = $derived([...$connections.values()].filter(
-    (connection) => connection.status === 'connected' && connection.inventory.state !== 'ready',
+    (connection) => connection.status === 'connected' && connection.inventory.state === 'error',
   ).length);
+  const loading = $derived([...$connections.values()].some((connection) =>
+    connection.status === 'connecting' || (connection.status === 'connected' && connection.inventory.state === 'starting')));
   const relaysWithoutVoice = $derived(relayRows
     .filter(({ connection }) => connection?.status === 'connected'
       && !connection.speechLanguages.includes($speechLanguage))
@@ -222,6 +215,7 @@
     && connection.capabilities.includes('speech_voice_management')));
   const manualRow = $derived(relayRows.find(({ relay }) => relay.id === manualRelayId));
   const removalRow = $derived(relayRows.find(({ relay }) => relay.id === removalRelayId));
+  const appHostingRelayId = $derived($relays.find((relay) => relayServesCurrentOrigin(relay.url))?.id);
   const appDeploymentOwner = $derived(relayRows.find(({ relay, connection }) => (
     !isReadOnlyRelay(relay.id)
     && connection?.status === 'connected'
@@ -229,83 +223,15 @@
     && connection.appDeploy.configured
     && connection.appDeploy.origin === location.origin
   )));
-  // The owner relay is behind the released app version but can self-update to
-  // exactly that version, so one action can deploy the app before updating it.
-  const ownerUpdateReady = $derived.by(() => {
-    const connection = appDeploymentOwner?.connection;
-    if (!connection
-      || connection.releaseVersion === $appUpdate.upstreamVersion
-      || relayNeedsManualBootstrap(connection)) return false;
-    const update = connection.update;
-    return connection.capabilities.includes('self_update')
-      && update.state === 'available'
-      && update.can_install
-      && Boolean(update.target_revision)
-      && update.available_version === $appUpdate.upstreamVersion;
-  });
-  const safeUpdateAction = $derived.by((): SafeUpdateAction | null => {
-    if (appUpdateChecking || $appUpdate.state === 'failed') return null;
-    const targetVersion = $appUpdate.upstreamVersion;
-    if ($appUpdate.state === 'reload-ready') {
-      return {
-        kind: 'reload_app',
-        targetVersion: $appUpdate.deployedVersion,
-        phoneTarget: {
-          version: $appUpdate.deployedVersion,
-          assets: $appUpdate.deployedAssets,
-          build: $appUpdate.deployedBuild || '',
-        },
-        description: `Load the verified phone app v${$appUpdate.deployedVersion}.`,
-      };
-    }
-    if ($appUpdate.state === 'deployment-required') {
-      const owner = appDeploymentOwner;
-      if (!owner?.connection || !targetVersion) return null;
-      if (owner.connection.releaseVersion === targetVersion
-        && ['scheduled', 'deploying'].includes(owner.connection.appDeploy.state)) return null;
-      if (owner.connection.releaseVersion === targetVersion) {
-        return {
-          kind: 'deploy_app',
-          relayId: owner.relay.id,
-          targetVersion,
-          appRelayId: owner.relay.id,
-          phoneAppRequired: true,
-          phoneTarget: appPhoneTarget(targetVersion),
-          description: `Publish the phone app from ${owner.relay.label}, then continue with any remaining relay updates.`,
-        };
-      }
-      if (!ownerUpdateReady) return null;
-      return {
-        kind: 'install_relay',
-        relayId: owner.relay.id,
-        targetVersion,
-        appRelayId: owner.relay.id,
-        phoneAppRequired: true,
-        phoneTarget: appPhoneTarget(targetVersion),
-        description: `Publish the phone app first, then update ${owner.relay.label} and continue with the remaining relays.`,
-      };
-    }
-    const installable = relayRows.filter(({ relay, connection }) => (
-      !isReadOnlyRelay(relay.id)
-      && connection?.status === 'connected'
-      && connection.capabilities.includes('self_update')
-      && !relayNeedsManualBootstrap(connection)
-      && connection.update.state === 'available'
-      && connection.update.can_install
-      && Boolean(connection.update.target_revision)
-    ));
-    const selected = installable.find(({ relay }) => relay.id === appDeploymentOwner?.relay.id) || installable[0];
-    if (!selected?.connection) return null;
-    return {
-      kind: 'install_relay',
-      relayId: selected.relay.id,
-      targetVersion: selected.connection.update.available_version,
-      appRelayId: '',
-      phoneAppRequired: false,
-      phoneTarget: null,
-      description: `Update ${selected.relay.label} first, then continue safely with each remaining relay.`,
-    };
-  });
+  const ownerReady = $derived(ownerUpdateReady(appDeploymentOwner?.connection, $appUpdate.upstreamVersion));
+  const safeUpdate = $derived(safeUpdateAction(
+    $appUpdate,
+    appUpdateChecking,
+    appDeploymentOwner,
+    relayRows,
+    readOnlyRelayIds,
+    appHostingRelayId,
+  ));
   const relayUpdateCount = $derived(relayRows.filter(
     ({ connection }) => connection?.update.state === 'available',
   ).length);
@@ -346,11 +272,9 @@
       : /Android/i.test(userAgent)
         ? 'android'
         : 'other';
-    const standalone = (window.matchMedia?.('(display-mode: standalone)').matches ?? false)
-      || (navigator as Navigator & { standalone?: boolean }).standalone === true;
     return {
       platform,
-      installed: standalone,
+      installed: runningAsInstalledApp(),
       supports_push: pushSupported(),
       permission: notificationsSupported() ? Notification.permission : 'unavailable',
     };
@@ -397,67 +321,6 @@
     deviceLock = value && changed;
   }
 
-  function relayUpdateMeta(connection?: RelayConnectionView) {
-    if (!connection || connection.status !== 'connected') {
-      return {
-        label: 'Update status unavailable',
-        detail: 'Connect this relay to check its version.',
-        warning: false,
-      };
-    }
-    if (relayNeedsManualBootstrap(connection)) {
-      return {
-        label: 'Manual update required',
-        detail: 'Open Update Help for the one-time Terminal bootstrap.',
-        warning: true,
-      };
-    }
-    const update = connection.update;
-    if (update.state === 'checking') return { label: 'Checking for updates…', detail: '', warning: false };
-    if (update.state === 'available') {
-      return {
-        label: `Update v${update.available_version} available`,
-        detail: `Revision ${shortRevision(update.available_revision)}`,
-        warning: true,
-      };
-    }
-    if (update.state === 'blocked') {
-      return {
-        label: `Update v${update.available_version} needs attention`,
-        detail: update.reason,
-        warning: true,
-      };
-    }
-    if (update.state === 'scheduled') {
-      return { label: 'Update scheduled…', detail: 'Preparing the verified release.', warning: true };
-    }
-    if (update.state === 'preparing') {
-      return { label: 'Verifying update…', detail: 'Checking release identity and transport compatibility.', warning: true };
-    }
-    if (update.state === 'deploying_app') {
-      return { label: 'Publishing phone app…', detail: 'Waiting for the app origin to serve the verified bundle.', warning: true };
-    }
-    if (update.state === 'installing') {
-      return { label: 'Installing update…', detail: 'The phone connection may briefly disconnect.', warning: true };
-    }
-    if (update.state === 'restarting') {
-      return { label: 'Restarting relay…', detail: 'The phone connection may briefly disconnect.', warning: true };
-    }
-    if (update.state === 'succeeded') {
-      return { label: 'Update installed', detail: `Running v${update.current_version}`, warning: false };
-    }
-    if (update.state === 'rolled_back') {
-      return { label: 'Update rolled back', detail: update.error, warning: true };
-    }
-    if (update.state === 'failed') {
-      return { label: 'Update operation failed', detail: update.error, warning: true };
-    }
-    const checked = update.checked_at
-      ? `Checked ${new Date(update.checked_at * 1_000).toLocaleString()}`
-      : 'Update check pending';
-    return { label: 'Up to date', detail: checked, warning: false };
-  }
-
   async function checkRelayUpdate(relayId: string) {
     busyRelayId = relayId;
     try {
@@ -490,9 +353,9 @@
   }
 
   function requestSafeUpdate() {
-    if (!safeUpdateAction) return;
-    pendingUpdateAction = safeUpdateAction;
-    pendingReloadRisk = safeUpdateAction.kind === 'reload_app' ? reloadRisk() : null;
+    if (!safeUpdate) return;
+    pendingUpdateAction = safeUpdate;
+    pendingReloadRisk = safeUpdate.kind === 'reload_app' ? reloadRisk() : null;
     updateOpen = true;
   }
 
@@ -506,10 +369,9 @@
       relayStore.showToast('Clipboard access is unavailable. Select the text manually.', true);
       return;
     }
-    try {
-      await navigator.clipboard.writeText(command);
+    if (await copyText(command)) {
       relayStore.showToast(`${installation} update command copied.`);
-    } catch {
+    } else {
       relayStore.showToast('Could not copy. Select it manually.', true);
     }
   }
@@ -583,7 +445,7 @@
 
   async function changeSpeechVoice(relayId: string, language: string, install: boolean) {
     const key = speechVoiceKey(relayId, language);
-    if (speechVoiceBusy.includes(key)) return;
+    if (isReadOnlyRelay(relayId) || speechVoiceBusy.includes(key)) return;
     speechVoiceBusy = [...speechVoiceBusy, key];
     try {
       if (install) await relayStore.installSpeechVoice(relayId, language);
@@ -647,14 +509,17 @@
 
 <main
   class="page settings-page"
+  bind:this={searchRoot}
   aria-labelledby="settings-title"
   data-app-assets={APP_ASSET_VERSION}
   data-app-build={APP_BUILD_ID}
 >
   <h2 id="settings-title">Settings</h2>
+  <SettingsSearch root={searchRoot} />
 
   <Card>
     <h3>Relays</h3>
+    <ScanSetupCode />
     <form class="form-stack" onsubmit={addRelay}>
       <label for="relay-label">Relay Name</label>
       <input id="relay-label" bind:value={relayLabel} placeholder="Fedora" />
@@ -671,6 +536,8 @@
       {#if !$relays.length}<p class="hint">No relays configured.</p>{/if}
       {#each relayRows as { relay, connection } (relay.id)}
         {@const connectionStatus = connection?.status || 'disconnected'}
+        {@const inventoryPending = connectionStatus === 'connected' && connection?.inventory.state !== 'ready'}
+        {@const mark = relayStatusMark(connection)}
         {@const version = relayVersionMeta(connection)}
         {@const update = relayUpdateMeta(connection)}
         {@const manualUpdate = Boolean(connection && relayNeedsManualBootstrap(connection))}
@@ -678,13 +545,8 @@
         {@const gateways = currentRelay.gatewayUrls || []}
         {@const connectionPath = relayPathLabel(connection, currentRelay)}
         {@const herdr = connection?.herdrStatus}
-        {@const herdrFeatureWarnings = herdrWarnings(herdr?.features)}
         <article class="relay-row">
-          <span
-            class={`status-dot status-${connectionStatus === 'connected' && connection?.inventory.state === 'ready' ? 'success' : connectionStatus === 'connecting' || connectionStatus === 'connected' ? 'warning' : 'danger'}`}
-            role="img"
-            aria-label={`${relay.label} relay ${connectionStatus}`}
-          ></span>
+          <StatusMark {...mark} label={inventoryPending ? undefined : `${relay.label} relay ${mark.label}`} />
           <div class="relay-info">
             <strong>{relay.label}</strong>
             {#if connectionPath}<small>Connection: {connectionPath}</small>{/if}
@@ -715,25 +577,30 @@
               </small>
               <PairDeferredRelay relayId={relay.id} onPair={(id) => relayStore.pairDeferredRelay(id)} />
             {/if}
-            {#if connectionStatus === 'connected' && connection?.inventory.state !== 'ready'}
+            {#if inventoryPending}
               <small class="warning" role="status">
                 {connection?.inventory.state === 'error'
-                  ? connection.inventory.message || 'Herdr agent inventory unavailable.'
-                  : 'Loading Herdr agent inventory…'}
+                  ? connection.inventory.message || `${productName(herdr)} agent inventory unavailable.`
+                  : `Loading ${productName(herdr)} agent inventory…`}
               </small>
             {/if}
             {#if version}<small class:warning={version.tone === 'warning'} title={version.title}>{version.label}</small>{/if}
-            <small>
-              <span>Herdr client: {herdr?.installed_client_version || 'unknown'}</span>
-              <span>
-                Herdr server: {herdr?.server_version || 'unavailable/unknown'}
-                {#if herdr?.server_protocol_known} · protocol {herdr.server_protocol}{/if}
-                {#if herdr?.endpoint_protocol_generation} · endpoint generation {herdr.endpoint_protocol_generation}{/if}
-              </span>
-            </small>
-            <small>Herdr 0.9.0 recommended.</small>
-            {#if herdrFeatureWarnings}
-              <small class="warning herdr-feature-warning" role="status">{herdrFeatureWarnings}</small>
+            {#if herdr?.product === 'rex'}
+              <small>Rex server: {herdr.server_version || 'unknown'}</small>
+            {:else}
+              {@const herdrFeatureWarnings = herdrWarnings(herdr?.features)}
+              <small>
+                <span>Herdr client: {herdr?.installed_client_version || 'unknown'}</span>
+                <span>
+                  Herdr server: {herdr?.server_version || 'unavailable/unknown'}
+                  {#if herdr?.server_protocol_known} · protocol {herdr.server_protocol}{/if}
+                  {#if herdr?.endpoint_protocol_generation} · endpoint generation {herdr.endpoint_protocol_generation}{/if}
+                </span>
+              </small>
+              <small>Herdr 0.9.0 recommended.</small>
+              {#if herdrFeatureWarnings}
+                <small class="warning herdr-feature-warning" role="status">{herdrFeatureWarnings}</small>
+              {/if}
             {/if}
             <small class:warning={update.warning} role="status">{update.label}</small>
             {#if update.detail}<small class:warning={update.warning} title={update.detail}>{update.detail}</small>{/if}
@@ -750,7 +617,7 @@
               <Button
                 variant="secondary"
                 size="sm"
-                disabled={connectionStatus !== 'connected' || busyRelayId === relay.id || ['scheduled', 'preparing', 'deploying_app', 'installing', 'restarting'].includes(connection.update.state)}
+                disabled={connectionStatus !== 'connected' || busyRelayId === relay.id || relayUpdateRunning(connection.update.state)}
                 aria-label={`Check ${relay.label} for updates`}
                 onclick={() => checkRelayUpdate(relay.id)}
               >Check</Button>
@@ -928,7 +795,7 @@
                     variant="danger"
                     size="sm"
                     aria-busy={busy}
-                    disabled={busy}
+                    disabled={busy || isReadOnlyRelay(relay.id)}
                     aria-label={`Remove the ${language.label} voice on ${relay.label}`}
                     onclick={() => changeSpeechVoice(relay.id, language.code, false)}
                   >{busy ? 'Removing…' : 'Remove'}</Button>
@@ -937,7 +804,7 @@
                     variant="secondary"
                     size="sm"
                     aria-busy={busy}
-                    disabled={busy}
+                    disabled={busy || isReadOnlyRelay(relay.id)}
                     aria-label={`Download the ${language.label} voice on ${relay.label}`}
                     onclick={() => changeSpeechVoice(relay.id, language.code, true)}
                   >{busy ? 'Downloading…' : 'Download'}</Button>
@@ -969,12 +836,15 @@
 
   <Card>
     <h3>Status</h3>
-    <p><span class={`status-dot status-${degradedCount ? 'warning' : connectedCount ? 'success' : 'danger'}`}></span> {connectedCount}/{$relays.length} relays connected · {$agents.length} agents</p>
+    <p>
+      <StatusMark {...connectionMarks[degradedCount ? 'degraded' : loading ? 'loading' : connectedCount ? 'connected' : 'disconnected']} />
+      {connectedCount}/{$relays.length} relays connected · {$agents.length} agents{#if loading} · Connecting or loading inventory{/if}
+    </p>
     {#if degradedCount}<p class="warning" role="status">{degradedCount} connected {degradedCount === 1 ? 'relay has' : 'relays have'} unavailable agent inventory.</p>{/if}
   </Card>
 
   <Card>
-    <h3>About</h3>
+    <h3>Updates{#if settingsUpdateLabel($connections, $appUpdateStatus.state) !== 'Settings'} · Update notice{/if}</h3>
     <p>Phone app version {APP_VERSION}</p>
     <div class="app-update-status" aria-busy={appUpdateChecking}>
       <div class:app-update-status-hidden={appUpdateChecking} aria-hidden={appUpdateChecking}>
@@ -984,8 +854,8 @@
           <p class="warning" role="status">
             Version {appUpdateForLayout.upstreamVersion} is released, but this app origin still serves {appUpdateForLayout.deployedVersion}.
           </p>
-          {#if appDeploymentOwner}
-            {#if ['scheduled', 'preparing', 'deploying_app', 'installing', 'restarting'].includes(appDeploymentOwner.connection?.update.state || '')}
+          {#if appDeploymentOwner && !appHostingRelayId}
+            {#if appDeploymentOwner.connection && relayUpdateRunning(appDeploymentOwner.connection.update.state)}
               <p class="hint" role="status">Publishing v{appUpdateForLayout.upstreamVersion} and waiting for this app origin to update. This can take up to two minutes; the relay remains online.</p>
             {:else if ['scheduled', 'deploying'].includes(appDeploymentOwner.connection?.appDeploy.state || '')}
               <p class="hint" role="status">Publishing v{appUpdateForLayout.upstreamVersion} from {appDeploymentOwner.relay.label} and waiting for this app origin to update. This can take up to two minutes.</p>
@@ -994,7 +864,7 @@
             {:else if appDeploymentOwner.connection?.releaseVersion !== appUpdateForLayout.upstreamVersion}
               {#if appDeploymentOwner.connection && relayNeedsManualBootstrap(appDeploymentOwner.connection)}
                 <p class="warning" role="status">{appDeploymentOwner.relay.label} needs the one-time Terminal bootstrap shown in Update Help before it can deploy this app version.</p>
-              {:else if ownerUpdateReady}
+              {:else if ownerReady}
                 <p class="hint">{appDeploymentOwner.relay.label} can deploy the app and update to {appUpdateForLayout.upstreamVersion} in one safe step.</p>
               {:else}
                 <p class="hint">No installable v{appUpdateForLayout.upstreamVersion} relay update is available from {appDeploymentOwner.relay.label} yet.</p>
@@ -1002,7 +872,7 @@
             {:else}
               <p class="hint">{appDeploymentOwner.relay.label} is authorized to deploy this app origin.</p>
             {/if}
-          {:else}
+          {:else if !appHostingRelayId}
             <p class="hint">This is a separately hosted app. Configure one relay as its deployment owner:</p>
             <pre class="update-command"><code>{APP_DEPLOY_SETUP_COMMAND}</code></pre>
           {/if}
@@ -1036,12 +906,12 @@
         onclick={checkAppAndRelays}
       >Check for Updates</Button>
       {#if updatePending}
-        <Button disabled={!safeUpdateAction || Boolean(busyRelayId)} onclick={requestSafeUpdate}>
-          {updateActionLabel(safeUpdateAction)}
+        <Button disabled={!safeUpdate || Boolean(busyRelayId)} onclick={requestSafeUpdate}>
+          {updateActionLabel(safeUpdate)}
         </Button>
       {/if}
     </div>
-    <p class="hint">Relay-hosted apps update with their relay. A separately hosted Pages app can be deployed only by its configured owner relay.</p>
+    <p class="hint">Relay-hosted apps update with their relay.</p>
   </Card>
 </main>
 

@@ -1,28 +1,44 @@
 <script lang="ts">
-
+  import { tick } from 'svelte';
+  import CodeTokens from '$components/CodeTokens.svelte';
+  import { fileLanguage, fitsSyntaxBudget, loadCodeColours, type LoadSyntax, type ScanCode } from '$lib/code-reading';
   import Button from '$components/ui/Button.svelte';
-  import { relayStore } from '$lib/store';
+  import type { FileTarget } from '$lib/file-links';
+  import { loadWorkspaceTree, loadWorkspaceFile, loadWorkspaceGitStatus, loadWorkspaceGitDiff, type WorkspaceFileTarget } from '$lib/workspace-inspection';
   import type { Agent, WorkspaceFile, WorkspaceGitDiff, WorkspaceGitStatus, WorkspaceTree } from '$lib/types';
 
   let {
     open = $bindable(false),
     agent,
+    fileTarget,
+    readOnly = false,
+    loadSyntax,
   }: {
     open?: boolean;
     agent: Agent | null;
+    fileTarget: WorkspaceFileTarget | null;
+    readOnly?: boolean;
+    loadSyntax: LoadSyntax;
   } = $props();
 
   let dialog = $state<HTMLDialogElement>();
+  let textarea = $state<HTMLTextAreaElement>();
+  let mirror = $state<HTMLElement>();
+  let diffElement = $state<HTMLElement>();
+  let forcedColours = $state(false);
   let query = $state('');
   let section = $state<'files' | 'changes'>('files');
   let tree = $state<WorkspaceTree | null>(null);
   let git = $state<WorkspaceGitStatus | null>(null);
   let preview = $state<WorkspaceFile | WorkspaceGitDiff | null>(null);
   let previewKind = $state<'file' | 'diff'>('file');
+  let previewLine = $state(0);
   let selectedPath = $state('');
   let loading = $state(false);
   let previewLoading = $state(false);
-  let error = $state('');
+  let treeError = $state('');
+  let previewError = $state('');
+  const error = $derived(previewError || (!fileTarget && section === 'files' ? treeError : ''));
   let gitReason = $state('');
   let workspaceGeneration = 0;
   let previewGeneration = 0;
@@ -50,7 +66,20 @@
   });
 
   $effect(() => {
+    if (!open) return;
+    const media = window.matchMedia('(forced-colors: active)');
+    const update = () => { forcedColours = media.matches; };
+    update();
+    media.addEventListener('change', update);
+    return () => media.removeEventListener('change', update);
+  });
+
+  $effect(() => {
     const target = agent;
+    if (open && fileTarget && (!target || target.pane_id !== fileTarget.pane_id || target.cwd !== fileTarget.cwd)) {
+      close();
+      return;
+    }
     const identity = target ? `${target.pane_id}\u0000${String(target.cwd || '')}` : '';
     if (!open || !target) {
       loadedIdentity = '';
@@ -75,31 +104,37 @@
     close();
   }
 
+  function capturePointer(event: PointerEvent) {
+    const target = event.currentTarget;
+    if (!(target instanceof HTMLElement)) return;
+    try {
+      target.setPointerCapture(event.pointerId);
+    } catch {
+      // Synthetic events and older webviews may not register an active pointer.
+    }
+  }
+
+  function releasePointer(event: PointerEvent) {
+    const target = event.currentTarget;
+    if (!(target instanceof HTMLElement) || !target.hasPointerCapture(event.pointerId)) return;
+    try {
+      target.releasePointerCapture(event.pointerId);
+    } catch {
+      // The pointer can be released by the browser before this handler runs.
+    }
+  }
+
   function startSidebarSwipe(event: PointerEvent) {
     if (event.pointerType !== 'touch' || !event.isPrimary) return;
     sidebarSwipe = { pointerId: event.pointerId, x: event.clientX, y: event.clientY };
-    const target = event.currentTarget;
-    if (target instanceof HTMLElement) {
-      try {
-        target.setPointerCapture(event.pointerId);
-      } catch {
-        // Synthetic events and older webviews may not register an active pointer.
-      }
-    }
+    capturePointer(event);
   }
 
   function finishSidebarSwipe(event: PointerEvent) {
     if (!sidebarSwipe || sidebarSwipe.pointerId !== event.pointerId) return;
     const start = sidebarSwipe;
     sidebarSwipe = null;
-    const target = event.currentTarget;
-    if (target instanceof HTMLElement && target.hasPointerCapture(event.pointerId)) {
-      try {
-        target.releasePointerCapture(event.pointerId);
-      } catch {
-        // The pointer can be released by the browser before this handler runs.
-      }
-    }
+    releasePointer(event);
     const horizontal = start.x - event.clientX;
     const vertical = Math.abs(start.y - event.clientY);
     if (horizontal < 48 || horizontal < vertical * 1.25) return;
@@ -129,14 +164,7 @@
   function startDiffPinch(event: PointerEvent) {
     if (event.pointerType !== 'touch' || diffPointers.size >= 2) return;
     diffPointers.set(event.pointerId, { x: event.clientX, y: event.clientY });
-    const target = event.currentTarget;
-    if (target instanceof HTMLElement) {
-      try {
-        target.setPointerCapture(event.pointerId);
-      } catch {
-        // Synthetic events and older webviews may not register an active pointer.
-      }
-    }
+    capturePointer(event);
     const distance = diffPointerDistance();
     if (distance > 0) diffPinch = { distance, zoom: diffZoom };
   }
@@ -153,14 +181,7 @@
 
   function finishDiffPinch(event: PointerEvent) {
     if (!diffPointers.delete(event.pointerId)) return;
-    const target = event.currentTarget;
-    if (target instanceof HTMLElement && target.hasPointerCapture(event.pointerId)) {
-      try {
-        target.releasePointerCapture(event.pointerId);
-      } catch {
-        // The browser may release capture before pointerup reaches this handler.
-      }
-    }
+    releasePointer(event);
     diffPinch = null;
   }
 
@@ -170,95 +191,132 @@
     setDiffZoom(diffZoom * Math.exp(-event.deltaY * 0.01));
   }
 
-  function diffLineTone(line: string): string {
-    if (line.startsWith('diff --git ') || line.startsWith('index ') || line.startsWith('new file mode ')
-      || line.startsWith('deleted file mode ') || line.startsWith('similarity index ')
-      || line.startsWith('rename from ') || line.startsWith('rename to ')
-      || line.startsWith('Binary files ')) return 'diff-meta';
-    if (line.startsWith('--- ') || line.startsWith('+++ ')) return 'diff-file';
-    if (line.startsWith('@@')) return 'diff-hunk';
-    if (line.startsWith('+')) return 'diff-addition';
-    if (line.startsWith('-')) return 'diff-deletion';
-    if (line.startsWith('\\ ')) return 'diff-note';
-    return 'diff-context';
+  let scanner = $state<ScanCode | null>(null);
+  const fileText = $derived(preview && 'kind' in preview && preview.kind === 'text' ? preview.text : undefined);
+  const diffText = $derived(preview && 'diff' in preview ? preview.diff : undefined);
+  const language = $derived.by(() => {
+    const text = fileText ?? diffText;
+    if (!open || !preview || !text || (fileText && forcedColours)) return;
+    const language = fileLanguage(preview.path);
+    return language && fitsSyntaxBudget(text) ? language : undefined;
+  });
+  $effect(() => {
+    const current = preview;
+    if (!current || !language || scanner || (diffText && !diffElement)) return;
+    return loadCodeColours(diffElement, loadSyntax, scan => { scanner = scan; });
+  });
+
+  const fileTokens = $derived(language && scanner && fileText ? scanner(fileText.replace(/\r\n?/g, '\n'), language) : null);
+  const diffRows = $derived.by(() => {
+    if (!diffText) return [];
+    let inHunk = false;
+    return diffText.split('\n').map(line => {
+      const sign = line[0];
+      let tone = 'diff-context';
+      let body = false;
+      if (line.startsWith('@@')) {
+        inHunk = true;
+        tone = 'diff-hunk';
+      } else if (line.startsWith('\\ ')) tone = 'diff-note';
+      else if (inHunk && (!line || sign === '+' || sign === '-' || sign === ' ')) {
+        body = Boolean(line);
+        tone = sign === '+' ? 'diff-addition' : sign === '-' ? 'diff-deletion' : 'diff-context';
+      } else {
+        inHunk = false;
+        if (line.startsWith('--- ') || line.startsWith('+++ ')) tone = 'diff-file';
+        else if (/^(?:diff --git|index|(?:new|deleted) file mode|similarity index|rename (?:from|to)|Binary files) /u.test(line)) tone = 'diff-meta';
+        else if (sign === '+' || sign === '-') tone = sign === '+' ? 'diff-addition' : 'diff-deletion';
+      }
+      const tokens = body && language && scanner ? scanner(line.slice(1), language) : null;
+      return { line, sign, tone, tokens };
+    });
+  });
+
+  function syncMirror() {
+    if (!textarea || !mirror) return;
+    mirror.style.transform = `translate(${-textarea.scrollLeft}px, ${-textarea.scrollTop}px)`;
   }
+
+  $effect(() => {
+    if (textarea && mirror) syncMirror();
+  });
 
 
   async function loadWorkspace(target: Agent) {
     const current = ++workspaceGeneration;
     previewGeneration += 1;
     query = '';
-    sidebarOpen = true;
+    sidebarOpen = !fileTarget;
     section = 'files';
     tree = null;
     git = null;
     preview = null;
+    previewLine = 0;
     previewLoading = false;
     selectedPath = '';
     resetDiffZoom();
-    error = '';
+    treeError = '';
+    previewError = '';
     gitReason = '';
     loading = true;
+    if (fileTarget) void showPreview(fileTarget.path, 'file', fileTarget);
+    const [treeResult, gitResult] = await Promise.allSettled([
+      loadWorkspaceTree(target),
+      loadWorkspaceGitStatus(target),
+    ]);
+    if (current !== workspaceGeneration) return;
+    if (treeResult.status === 'fulfilled') tree = treeResult.value;
+    else treeError = (treeResult.reason as Error).message;
+    if (gitResult.status === 'fulfilled') {
+      git = gitResult.value;
+      if (!git.available) gitReason = 'This workspace is not inside a Git repository.';
+    } else {
+      git = { available: false, files: [] };
+      gitReason = gitResult.reason instanceof Error
+        ? gitResult.reason.message
+        : 'Git status could not be read.';
+    }
+    loading = false;
+  }
+
+  async function showPreview(path: string, kind: 'file' | 'diff', link?: FileTarget) {
+    if (!agent) return;
+    const current = ++previewGeneration;
+    selectedPath = path;
+    preview = null;
+    previewLine = 0;
+    previewKind = kind;
+    resetDiffZoom();
+    previewError = '';
+    previewLoading = true;
     try {
-      const [treeResult, gitResult] = await Promise.allSettled([
-        relayStore.loadWorkspaceTree(target),
-        relayStore.loadWorkspaceGitStatus(target),
-      ]);
-      if (current !== workspaceGeneration) return;
-      if (treeResult.status === 'rejected') throw treeResult.reason;
-      tree = treeResult.value;
-      if (gitResult.status === 'fulfilled') {
-        git = gitResult.value;
-        if (!git.available) gitReason = 'This workspace is not inside a Git repository.';
-      } else {
-        git = { available: false, files: [] };
-        gitReason = gitResult.reason instanceof Error
-          ? gitResult.reason.message
-          : 'Git status could not be read.';
+      const next = await (kind === 'file'
+        ? loadWorkspaceFile(agent, path)
+        : loadWorkspaceGitDiff(agent, path));
+      if (current === previewGeneration) preview = next;
+    } catch (loadError) {
+      if (current === previewGeneration) {
+        const message = (loadError as Error).message;
+        previewError = link ? `Could not open ${path}: ${message}` : message;
       }
-    } catch (loadError) {
-      if (current === workspaceGeneration) error = (loadError as Error).message;
-    } finally {
-      if (current === workspaceGeneration) loading = false;
-    }
-  }
-
-  async function showFile(path: string) {
-    if (!agent) return;
-    const current = ++previewGeneration;
-    selectedPath = path;
-    preview = null;
-    previewKind = 'file';
-    resetDiffZoom();
-    error = '';
-    previewLoading = true;
-    try {
-      const next = await relayStore.loadWorkspaceFile(agent, path);
-      if (current === previewGeneration) preview = next;
-    } catch (loadError) {
-      if (current === previewGeneration) error = (loadError as Error).message;
     } finally {
       if (current === previewGeneration) previewLoading = false;
     }
+    if (!link?.line) return;
+    await tick();
+    if (current === previewGeneration && textarea) showLine(textarea, link.line);
   }
 
-  async function showDiff(path: string) {
-    if (!agent) return;
-    const current = ++previewGeneration;
-    selectedPath = path;
-    preview = null;
-    previewKind = 'diff';
-    resetDiffZoom();
-    error = '';
-    previewLoading = true;
-    try {
-      const next = await relayStore.loadWorkspaceGitDiff(agent, path);
-      if (current === previewGeneration) preview = next;
-    } catch (loadError) {
-      if (current === previewGeneration) error = (loadError as Error).message;
-    } finally {
-      if (current === previewGeneration) previewLoading = false;
-    }
+  function showLine(element: HTMLTextAreaElement, line: number) {
+    const lines = element.value.split('\n');
+    if (line > lines.length) return;
+    let start = 0;
+    for (let index = 0; index < line - 1; index += 1) start += lines[index].length + 1;
+    element.setSelectionRange(start, start + lines[line - 1].length);
+    const { paddingTop, lineHeight } = getComputedStyle(element);
+    element.scrollTop = parseFloat(paddingTop) + (line - 1) * parseFloat(lineHeight);
+    syncMirror();
+    previewLine = line;
   }
 
   function selectSection(next: 'files' | 'changes') {
@@ -268,9 +326,10 @@
     section = next;
     sidebarOpen = true;
     preview = null;
+    previewLine = 0;
     selectedPath = '';
     resetDiffZoom();
-    error = '';
+    previewError = '';
   }
 
   function statusLabel(status: string): string {
@@ -338,13 +397,17 @@
         >
           {#if loading}
             <p class="workspace-message" role="status">Reading workspace…</p>
+          {:else if section === 'files' && fileTarget && treeError}
+            <p class="workspace-error" role="alert">{treeError}</p>
           {:else if section === 'files'}
             {#if tree?.truncated}<p class="workspace-notice">File list limited to the first 4,000 entries.</p>{/if}
             {#each filteredEntries as entry (entry.path)}
               {#if entry.kind === 'directory'}
                 <div class="workspace-directory" style={`--path-depth: ${pathDepth(entry.path)}`} title={entry.path}>▸ {entry.name}</div>
+              {:else if readOnly}
+                <div class="workspace-entry" style={`--path-depth: ${pathDepth(entry.path)}`} title={entry.path}>{entry.name}</div>
               {:else}
-                <button class:active={selectedPath === entry.path && previewKind === 'file'} style={`--path-depth: ${pathDepth(entry.path)}`} type="button" title={entry.path} onclick={() => showFile(entry.path)}>{entry.name}</button>
+                <button class:active={selectedPath === entry.path && previewKind === 'file'} style={`--path-depth: ${pathDepth(entry.path)}`} type="button" title={entry.path} onclick={() => showPreview(entry.path, 'file')}>{entry.name}</button>
               {/if}
             {:else}
               <p class="workspace-message">No matching files.</p>
@@ -352,9 +415,13 @@
           {:else if git?.available}
             {#if git.truncated}<p class="workspace-notice">Changed-file list is truncated.</p>{/if}
             {#each filteredChanges as changed (changed.path)}
-              <button class:active={selectedPath === changed.path && previewKind === 'diff'} type="button" title={changed.path} onclick={() => showDiff(changed.path)}>
-                <span>{changed.path}</span><em>{statusLabel(changed.status)}</em>
-              </button>
+              {#if readOnly}
+                <div class="workspace-entry" title={changed.path}><span>{changed.path}</span><em>{statusLabel(changed.status)}</em></div>
+              {:else}
+                <button class:active={selectedPath === changed.path && previewKind === 'diff'} type="button" title={changed.path} onclick={() => showPreview(changed.path, 'diff')}>
+                  <span>{changed.path}</span><em>{statusLabel(changed.status)}</em>
+                </button>
+              {/if}
             {:else}
               <p class="workspace-message">No matching changes.</p>
             {/each}
@@ -374,8 +441,13 @@
               <figcaption>{preview.path} · {Math.ceil(preview.size / 1024)} KB</figcaption>
             </figure>
           {:else if preview && 'kind' in preview}
-            <header class="preview-heading"><strong>{preview.path}</strong><span>{Math.ceil(preview.size / 1024)} KB</span></header>
-            <textarea class="workspace-code-preview" readonly wrap="off" spellcheck="false" aria-label={`Contents of ${preview.path}`} value={preview.text || ''}></textarea>
+            <header class="preview-heading"><strong>{preview.path}</strong><span>{#if previewLine}Line {previewLine} · {/if}{Math.ceil(preview.size / 1024)} KB</span></header>
+            <div class="workspace-file-text" class:coloured={fileTokens !== null}>
+              {#if fileTokens}
+                <pre class="workspace-code-preview workspace-code-mirror" aria-hidden="true" bind:this={mirror}><CodeTokens tokens={fileTokens} /></pre>
+              {/if}
+              <textarea bind:this={textarea} class="workspace-code-preview" onscroll={syncMirror} readonly wrap="off" spellcheck="false" aria-label={`Contents of ${preview.path}`} value={preview.text || ''}></textarea>
+            </div>
           {:else if preview && 'diff' in preview}
             <header class="preview-heading">
               <strong>{preview.path}</strong>
@@ -391,6 +463,7 @@
             {#if preview.diff}
               <pre
                 class="workspace-code-preview workspace-diff"
+                bind:this={diffElement}
                 style={`--diff-zoom: ${diffZoom}`}
                 aria-label={`Diff for ${preview.path}`}
                 onpointerdown={startDiffPinch}
@@ -398,10 +471,12 @@
                 onpointerup={finishDiffPinch}
                 onpointercancel={finishDiffPinch}
                 onwheel={zoomDiffWheel}
-              >{#each preview.diff.split('\n') as line, index (index)}<span class={`workspace-diff-line ${diffLineTone(line)}`}>{line}</span>{/each}</pre>
+              >{#each diffRows as { line, sign, tone, tokens }, index (index)}<span class={`workspace-diff-line ${tone}`}>{#if tokens}{sign}<CodeTokens {tokens} />{:else}{line}{/if}</span>{/each}</pre>
             {:else}
               <p class="workspace-message">No text diff for this file.</p>
             {/if}
+          {:else if readOnly}
+            <p class="workspace-message">Reader devices can see file names, not their contents.</p>
           {:else}
             <p class="workspace-message">Choose a {section === 'files' ? 'file' : 'change'} to preview it.</p>
           {/if}

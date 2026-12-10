@@ -44,9 +44,36 @@ systemd_field() {
 }
 
 relay_release_root() {
-    printf '%s\n' "${HERDR_RELEASE_ROOT:-${XDG_DATA_HOME:-$HOME/.local/share}/herdr-mobile-relay}"
+    printf '%s\n' "${INSTALL_ROOT:-${HERDR_RELEASE_ROOT:-${XDG_DATA_HOME:-$HOME/.local/share}/herdr-mobile-relay}}"
 }
 
+
+state_command() {
+    "$(relay_binary)" stable-state "$@"
+}
+
+state_get() {
+    state_command get "$STATE_FILE" "$1"
+}
+
+state_update() {
+    state_command update "$STATE_FILE" "$@"
+}
+
+wait_for_exit() {
+    local pid="$1"
+    local attempts="$2"
+    local attempt
+    for ((attempt = 0; attempt < attempts; attempt++)); do
+        if ! kill -0 "$pid" 2>/dev/null; then
+            wait "$pid" 2>/dev/null || true
+            return 0
+        fi
+        sleep 1
+    done
+    kill -KILL "$pid" 2>/dev/null || true
+    wait "$pid" 2>/dev/null || true
+}
 
 relay_binary() {
     local binary
@@ -67,6 +94,48 @@ relay_binary() {
         return 1
     fi
     printf '%s\n' "$binary"
+}
+
+install_setup_agent_hooks() {
+    case "$HERDR_RELAY_BACKEND" in hc|rex) ;; *) return 0 ;; esac
+
+    local binary
+    binary="$(relay_release_root)/current/herdr-mobile-relay"
+    if [ ! -f "$binary" ] || [ ! -x "$binary" ]; then
+        echo 'To enable Conversation for Codex, OpenCode, Omp, Cursor, Qoder and agy, run "herdr-mobile-relay agent-hooks install" from an installed release.'
+        return 0
+    fi
+    if ! "$binary" agent-hooks install; then
+        echo '⚠ Relay setup succeeded, but agent hook installation failed. Retry with herdr-mobile-relay agent-hooks install.' >&2
+    fi
+}
+
+relay_backend_name() {
+    case "$HERDR_RELAY_BACKEND" in
+        hc) echo herdr-core ;;
+        rex) echo Rex ;;
+        *) echo "the Herdr TUI" ;;
+    esac
+}
+
+# Older releases may silently serve the TUI instead of the requested backend.
+# A missing release passes here: setup installs one, and later steps report it.
+require_backend_release() {
+    local binary identity
+
+    [ "$HERDR_RELAY_BACKEND" != herdr ] || return 0
+    binary="$(relay_binary 2>/dev/null)" || return 0
+    identity="$("$binary" version --json 2>/dev/null)" || identity=""
+    case "$identity" in
+        *'"backends":'*"\"$HERDR_RELAY_BACKEND\""*) return 0 ;;
+    esac
+    echo "✗ The installed relay release ($(json_string_field "$identity" version)) cannot serve $(relay_backend_name)." >&2
+    if [ "$HERDR_RELAY_BACKEND" = rex ]; then
+        echo "  Install the latest release first (herdr plugin install 0cv/herdr-mobile-relay, or install.sh), then retry." >&2
+        return 1
+    fi
+    echo "  Install 0.25.0 or newer first (herdr plugin install 0cv/herdr-mobile-relay, or install.sh), then retry." >&2
+    return 1
 }
 
 # The plugin is installed from a git clone, so its verified release belongs to
@@ -183,6 +252,16 @@ expand_config_path() {
     esac
     canonical_file_path "$path"
 }
+normalize_hostname() {
+    local hostname
+
+    hostname="$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')"
+    hostname="${hostname#https://}"
+    hostname="${hostname#wss://}"
+    hostname="${hostname%%/*}"
+    printf '%s\n' "${hostname%.}"
+}
+
 valid_hostname() {
     local hostname="$1"
     local old_ifs
@@ -287,29 +366,6 @@ cloudflared_origin_cert() {
     printf '%s\n' "$HOME/.cloudflared/cert.pem"
 }
 
-# The Cloudflare name of a tunnel UUID. A generated config records the UUID as
-# its `tunnel:` scalar, so anything that reasons about the tunnel *name* — the
-# Herdr namespace guard above all — has to ask Cloudflare which name the id was
-# created with. Fails when the certificate cannot authorize the lookup, when
-# Cloudflare refuses it, or when the id names no live tunnel.
-cloudflared_tunnel_name_by_id() {
-    local uuid="$1"
-    local origin_cert="$2"
-    local list_output
-    local name
-
-    [ -r "$origin_cert" ] || return 1
-    list_output="$(mktemp "${TMPDIR:-/tmp}/herdr-tunnel-list.XXXXXX")" || return 1
-    if ! cloudflared tunnel --origincert "$origin_cert" list --id "$uuid" --output json > "$list_output"; then
-        rm -f "$list_output"
-        return 1
-    fi
-    name="$("$(relay_binary)" stable-state tunnel-name-by-id "$list_output" "$uuid")" || name=""
-    rm -f "$list_output"
-    [ -n "$name" ] || return 1
-    printf '%s\n' "$name"
-}
-
 cloudflare_cert_zone_name() {
     local origin_cert="$1"
     local payload
@@ -350,11 +406,78 @@ relogin_for_cloudflare_zone() {
     fi
 }
 
+dns_has_record() {
+    local hostname="$1"
+    local record_type
+    local response
+    shift
+    [ "$#" -gt 0 ] || set -- A AAAA CNAME
+
+    for record_type in "$@"; do
+        if ! response="$(curl -fsS --max-time 5 -H 'accept: application/dns-json' \
+            "https://cloudflare-dns.com/dns-query?name=$hostname&type=$record_type" 2>/dev/null)"; then
+            return 2
+        fi
+        if printf '%s' "$response" | grep -q '"Answer"'; then
+            return 0
+        fi
+    done
+    return 1
+}
+
 hostname_in_zone() {
     case "$1" in
         "$2" | *".$2") return 0 ;;
     esac
     return 1
+}
+
+ensure_hostname_in_cloudflare_zone() {
+    local hostname="$1"
+    local origin_cert="$2"
+    local cert_zone
+    local confirmation
+
+    cert_zone="$(cloudflare_cert_zone_name "$origin_cert" || true)"
+    if [ -z "$cert_zone" ]; then
+        echo "▸ The Cloudflare login domain could not be read; the created route will be verified exactly."
+        return 0
+    fi
+    if hostname_in_zone "$hostname" "$cert_zone"; then
+        return 0
+    fi
+
+    echo ""
+    echo "✗ The current Cloudflare login authorizes $cert_zone, not $hostname." >&2
+    echo "  Continuing would create $hostname.$cert_zone instead." >&2
+    case "${HERDR_STABLE_RELOGIN:-}" in
+        1|true) confirmation="y" ;;
+        0|false) confirmation="n" ;;
+        *)
+            if [ ! -t 0 ]; then
+                confirmation="n"
+            else
+                read -r -p "Sign in to Cloudflare for ${hostname#*.} now? [Y/n] " confirmation ||
+                    confirmation=""
+            fi
+            ;;
+    esac
+    case "$confirmation" in
+        ""|y|Y|yes|YES) ;;
+        *)
+            echo "  Run 'cloudflared tunnel login' and pick the zone that owns" >&2
+            echo "  $hostname, then run this again." >&2
+            return 1
+            ;;
+    esac
+
+    relogin_for_cloudflare_zone "$origin_cert" "${hostname#*.}" || return 1
+    cert_zone="$(cloudflare_cert_zone_name "$origin_cert" || true)"
+    if [ -z "$cert_zone" ] || ! hostname_in_zone "$hostname" "$cert_zone"; then
+        echo "✗ The new Cloudflare login still does not authorize $hostname." >&2
+        return 1
+    fi
+    echo "✓ Cloudflare authorized $cert_zone."
 }
 
 cloudflare_routed_hostname() {
@@ -363,18 +486,38 @@ cloudflare_routed_hostname() {
         head -1
 }
 
+relay_service_file() {
+    case "$(uname -s)" in
+        Linux) printf '%s\n' "$HOME/.config/systemd/user/$RELAY_SYSTEMD_LABEL" ;;
+        Darwin) printf '%s\n' "$HOME/Library/LaunchAgents/$RELAY_LAUNCHD_LABEL.plist" ;;
+        *) return 1 ;;
+    esac
+}
+
+relay_transport() {
+    local env_file="$1"
+
+    if [ -n "$(env_file_value "$env_file" HERDR_TAILSCALE_PORT)" ]; then
+        echo tailscale
+    elif [ -n "$(gateway_urls "$env_file")" ]; then
+        echo gateway
+    else
+        echo cloudflare
+    fi
+}
+
 installed_service_env_file() {
     local service_file
 
     case "$(uname -s)" in
         Linux)
-            service_file="$HOME/.config/systemd/user/herdr-mobile-relay.service"
+            service_file="$(relay_service_file)"
             if [ -r "$service_file" ]; then
                 systemd_field "$service_file" Environment
             fi
             ;;
         Darwin)
-            service_file="$HOME/Library/LaunchAgents/com.herdr-mobile-relay.service.plist"
+            service_file="$(relay_service_file)"
             if [ -r "$service_file" ]; then
                 awk '
                     /<key>HERDR_RELAY_ENV<\/key>/ { found = 1; next }
@@ -395,11 +538,37 @@ installed_service_env_file() {
     esac
 }
 
+select_instance() {
+    local backend="$1"
+
+    if [ "$backend" != herdr ]; then
+        unset HERDR_RELAY_ENV HERDR_PLUGIN_CONFIG_DIR HERDR_RELAY_PORT HERDR_RELAY_PLUGIN_PORT \
+            HERDR_TAILSCALE_PORT HERDR_GATEWAY_URL HERDR_GATEWAY_SELECTION CLOUDFLARED_CONFIG \
+            HERDR_BIN HERDR_BIN_PATH HERDR_SOCKET_PATH
+    fi
+    export HERDR_RELAY_BACKEND="$backend"
+    resolve_relay_instance
+}
+
+adopt_installed_service_env() {
+    local service_env
+
+    [ -z "${HERDR_RELAY_ENV:-}" ] || return 0
+    service_env="$(installed_service_env_file)" || return 1
+    [ -n "$service_env" ] || return 0
+    export HERDR_RELAY_ENV="$service_env"
+    if [ "${1:-}" = announce ]; then
+        echo "Reusing the installed relay configuration:"
+        echo "  $service_env"
+        echo ""
+    fi
+}
+
 update_launchd_release_paths() {
     local plist="$1"
     local service_wrapper="$2"
     local work_dir="$3"
-    local env_file="${4:-}"
+    local env_file="$4"
     local plist_buddy="${HERDR_PLIST_BUDDY:-/usr/libexec/PlistBuddy}"
 
     [ -x "$plist_buddy" ] || {
@@ -408,9 +577,7 @@ update_launchd_release_paths() {
     }
     "$plist_buddy" -c "Set :ProgramArguments:0 $service_wrapper" "$plist"
     "$plist_buddy" -c "Set :WorkingDirectory $work_dir" "$plist"
-    if [ -n "$env_file" ]; then
-        "$plist_buddy" -c "Set :EnvironmentVariables:HERDR_RELAY_ENV $env_file" "$plist"
-    fi
+    "$plist_buddy" -c "Set :EnvironmentVariables:HERDR_RELAY_ENV $env_file" "$plist"
 }
 
 require_user_service_context() {
@@ -501,11 +668,11 @@ reload_launchd_service_definition() {
 installed_relay_service_active() {
     case "$(uname -s)" in
         Darwin)
-            launchd_service_loaded "gui/$(id -u)/com.herdr-mobile-relay.service"
+            launchd_service_loaded "gui/$(id -u)/$RELAY_LAUNCHD_LABEL"
             ;;
         Linux)
             command -v systemctl >/dev/null 2>&1 &&
-                systemctl --user is-active --quiet herdr-mobile-relay.service
+                systemctl --user is-active --quiet "$RELAY_SYSTEMD_LABEL"
             ;;
         *)
             return 1
@@ -516,10 +683,10 @@ installed_relay_service_active() {
 restart_installed_relay_service() {
     case "$(uname -s)" in
         Darwin)
-            launchctl kickstart -k "gui/$(id -u)/com.herdr-mobile-relay.service"
+            launchctl kickstart -k "gui/$(id -u)/$RELAY_LAUNCHD_LABEL"
             ;;
         Linux)
-            systemctl --user restart herdr-mobile-relay.service
+            systemctl --user restart "$RELAY_SYSTEMD_LABEL"
             ;;
         *)
             return 1
@@ -590,6 +757,7 @@ node_bin_dir() {
 
     if [ -n "$env_file" ] && [ -f "$env_file" ]; then
         recorded="$(env_file_value "$env_file" HERDR_APP_DEPLOY_NODE_DIR)"
+        recorded="${recorded:-${HERDR_APP_DEPLOY_NODE_DIR:-}}"
     fi
     if on_path="$(command -v node 2>/dev/null)"; then
         on_path="$(dirname "$on_path")"
@@ -633,30 +801,28 @@ menu_item() {
     printf '  %s. %s\n' "$key" "$title"
 }
 
-generate_token() {
+generate_random_id() {
+    local label="$1"
+    local removed_characters="$2"
+
     if command -v openssl >/dev/null 2>&1; then
         openssl rand -hex 16
         return
     fi
     if command -v uuidgen >/dev/null 2>&1; then
-        uuidgen | tr '[:upper:]' '[:lower:]' | tr -d '-'
+        uuidgen | tr '[:upper:]' '[:lower:]' | tr -d "$removed_characters"
         return
     fi
-    echo "Cannot generate a relay token: install openssl or uuidgen." >&2
+    echo "Cannot generate a relay $label: install openssl or uuidgen." >&2
     return 1
 }
 
+generate_token() {
+    generate_random_id token '-'
+}
+
 generate_instance_id() {
-    if command -v openssl >/dev/null 2>&1; then
-        openssl rand -hex 16
-        return
-    fi
-    if command -v uuidgen >/dev/null 2>&1; then
-        uuidgen | tr '[:upper:]' '[:lower:]'
-        return
-    fi
-    echo "Cannot generate a relay instance ID: install openssl or uuidgen." >&2
-    return 1
+    generate_random_id "instance ID" ''
 }
 
 env_file_value() {
@@ -667,6 +833,7 @@ env_file_value() {
         return
     fi
     (
+        unset "$key"
         set -a
         # shellcheck source=/dev/null
         . "$env_file"
@@ -679,8 +846,6 @@ set_env_value_atomic() {
     local env_file="$1"
     local key="$2"
     local value="$3"
-    local directory
-    local temp_file
 
     case "$value" in
         *"'"*)
@@ -689,13 +854,24 @@ set_env_value_atomic() {
             ;;
     esac
 
+    rewrite_env_value_atomic "$env_file" "$key" "$value"
+}
+
+rewrite_env_value_atomic() {
+    local env_file="$1"
+    local key="$2"
+    local directory
+    local temp_file
+
     directory="$(dirname "$env_file")"
     mkdir -p "$directory"
     temp_file="$(mktemp "$directory/.relay-env.XXXXXX")"
     if [ -f "$env_file" ]; then
         grep -v "^${key}=" "$env_file" > "$temp_file" || true
     fi
-    printf "%s='%s'\n" "$key" "$value" >> "$temp_file"
+    if [ "$#" -eq 3 ]; then
+        printf "%s='%s'\n" "$key" "$3" >> "$temp_file"
+    fi
     chmod 600 "$temp_file"
     mv "$temp_file" "$env_file"
 }
@@ -705,44 +881,26 @@ remove_env_value_if_equals_atomic() {
     local key="$2"
     local expected="$3"
     local current
-    local directory
-    local temp_file
 
     if [ ! -f "$env_file" ]; then
         return
     fi
-    current="$(
-        set -a
-        # shellcheck source=/dev/null
-        . "$env_file"
-        set +a
-        printf '%s\n' "${!key-}"
-    )"
+    current="$(env_file_value "$env_file" "$key")"
     if [ "$current" != "$expected" ]; then
         return
     fi
 
-    directory="$(dirname "$env_file")"
-    temp_file="$(mktemp "$directory/.relay-env.XXXXXX")"
-    grep -v "^${key}=" "$env_file" > "$temp_file" || true
-    chmod 600 "$temp_file"
-    mv "$temp_file" "$env_file"
+    rewrite_env_value_atomic "$env_file" "$key"
 }
 
 remove_env_value_atomic() {
     local env_file="$1"
     local key="$2"
-    local directory
-    local temp_file
 
     if [ ! -f "$env_file" ] || ! grep -q "^${key}=" "$env_file"; then
         return
     fi
-    directory="$(dirname "$env_file")"
-    temp_file="$(mktemp "$directory/.relay-env.XXXXXX")"
-    grep -v "^${key}=" "$env_file" > "$temp_file" || true
-    chmod 600 "$temp_file"
-    mv "$temp_file" "$env_file"
+    rewrite_env_value_atomic "$env_file" "$key"
 }
 
 persist_github_token() {
@@ -781,6 +939,11 @@ ensure_relay_env() {
     # so no child of this shell (npx, wrangler, node, cloudflared) inherits it.
     unset GH_TOKEN GITHUB_TOKEN
 
+    if [ "$HERDR_RELAY_BACKEND" != herdr ]; then
+        umask 077
+        prepare_core_directory "$(dirname "$env_file")"
+        prepare_core_directory "${XDG_CACHE_HOME:-$HOME/.cache}/$RELAY_INSTANCE_NAME"
+    fi
     if [ ! -f "$env_file" ]; then
         umask 077
         touch "$env_file"
@@ -788,19 +951,31 @@ ensure_relay_env() {
     fi
 
     chmod 600 "$env_file"
-    if ! grep -q '^HERDR_RELAY_TOKEN=' "$env_file" || [ -z "$(env_file_value "$env_file" HERDR_RELAY_TOKEN)" ]; then
+    if [ -z "$(env_file_value "$env_file" HERDR_RELAY_TOKEN)" ]; then
         set_env_value_atomic "$env_file" HERDR_RELAY_TOKEN "$(generate_token)"
     fi
-    if ! grep -q '^HERDR_RELAY_INSTANCE_ID=' "$env_file" || [ -z "$(env_file_value "$env_file" HERDR_RELAY_INSTANCE_ID)" ]; then
+    if [ -z "$(env_file_value "$env_file" HERDR_RELAY_INSTANCE_ID)" ]; then
         set_env_value_atomic "$env_file" HERDR_RELAY_INSTANCE_ID "$(generate_instance_id)"
     fi
     if [ -n "$cloudflared_config" ]; then
         append_env_default "$env_file" CLOUDFLARED_CONFIG "$cloudflared_config"
     fi
-    persist_github_token "$env_file" "$release_token"
-    # Migrate older installs that exposed the token to the complete service
-    # process tree. Only the credential-file path remains in relay.env.
-    remove_env_value_atomic "$env_file" GH_TOKEN
+    if [ "$HERDR_RELAY_BACKEND" != herdr ]; then
+        append_env_default "$env_file" HERDR_RELAY_BACKEND "$HERDR_RELAY_BACKEND"
+        append_env_default "$env_file" HERDR_RELAY_PORT "$HERDR_RELAY_PORT"
+        append_env_default "$env_file" HERDR_RELAY_PLUGIN_PORT "$HERDR_RELAY_PLUGIN_PORT"
+        local key keys=(HC_SOCKET_PATH HC_SOCKET HC_SESSION)
+        if [ "$HERDR_RELAY_BACKEND" = rex ]; then keys=(REX_SERVER); fi
+        for key in "${keys[@]}"; do
+            if [ "${!key+x}" = x ]; then
+                append_env_default "$env_file" "$key" "${!key}"
+            fi
+        done
+        append_env_default "$env_file" XDG_CACHE_HOME "${XDG_CACHE_HOME:-$HOME/.cache}"
+        append_env_default "$env_file" XDG_CONFIG_HOME "${XDG_CONFIG_HOME:-$HOME/.config}"
+    else
+        persist_github_token "$env_file" "$release_token"
+    fi
 }
 
 load_relay_env() {
@@ -808,14 +983,30 @@ load_relay_env() {
     if [ ! -f "$env_file" ]; then
         return
     fi
+    local recorded
+    recorded="$(env_file_value "$env_file" HERDR_RELAY_BACKEND)"
+    if [ -n "$recorded" ] && [ "$recorded" != "$HERDR_RELAY_BACKEND" ]; then
+        echo "HERDR_RELAY_BACKEND disagrees with $env_file." >&2
+        return 1
+    fi
     set -a
     # shellcheck source=/dev/null
     . "$env_file"
     set +a
+    resolve_relay_instance
+}
+
+require_positive_integer() {
+    case "$1" in
+        ""|*[!0-9]*|0)
+            echo "$2 must be a positive integer." >&2
+            return 1
+            ;;
+    esac
 }
 
 wait_for_relay_health() {
-    local port="${1:-8375}"
+    local port="${1:-$RELAY_DEFAULT_PORT}"
     local attempts="${2:-15}"
     local delay="${3:-1}"
     local health
@@ -856,12 +1047,7 @@ wait_for_relay_health() {
         return 1
     fi
 
-    case "$attempts" in
-        ""|*[!0-9]*|0)
-            echo "Health-check attempts must be a positive integer." >&2
-            return 1
-            ;;
-    esac
+    require_positive_integer "$attempts" "Health-check attempts" || return 1
 
     for ((attempt = 1; attempt <= attempts; attempt++)); do
         if health="$(curl -fsS --max-time 2 "http://127.0.0.1:$port/readyz" 2>/dev/null)" &&
@@ -874,6 +1060,11 @@ wait_for_relay_health() {
         fi
     done
 
+    if [ "$HERDR_RELAY_BACKEND" = hc ]; then
+        echo "Start herdr-app or run hc server start for the selected HC_SESSION, then retry." >&2
+    elif [ "$HERDR_RELAY_BACKEND" = rex ]; then
+        echo "Open Rex and check REX_SERVER, then retry." >&2
+    fi
     return 1
 }
 
@@ -900,7 +1091,7 @@ gateway_registration_state() {
 # Blocks until the relay reports a live gateway registration, so the QR is only
 # printed for a relay the phone can actually reach.
 wait_for_gateway_registration() {
-    local port="${1:-8375}"
+    local port="${1:-$RELAY_DEFAULT_PORT}"
     local attempts="${2:-30}"
     local delay="${3:-1}"
     local attempt
@@ -911,12 +1102,7 @@ wait_for_gateway_registration() {
         return 1
     fi
 
-    case "$attempts" in
-        ""|*[!0-9]*|0)
-            echo "Gateway registration attempts must be a positive integer." >&2
-            return 1
-            ;;
-    esac
+    require_positive_integer "$attempts" "Gateway registration attempts" || return 1
 
     for ((attempt = 1; attempt <= attempts; attempt++)); do
         if health="$(curl -fsS --max-time 2 "http://127.0.0.1:$port/healthz" 2>/dev/null)"; then
@@ -952,8 +1138,6 @@ wait_for_relay_release_health() {
     local expected_revision="$5"
     local expected_web_hash="$6"
     local expected_instance="${7:-${HERDR_RELAY_INSTANCE_ID:-}}"
-    local health
-    local attempt
 
     [ -n "$expected_version" ] &&
         [ -n "$expected_revision" ] &&
@@ -962,23 +1146,25 @@ wait_for_relay_release_health() {
             return 1
         }
 
-    case "$attempts" in
-        ""|*[!0-9]*|0)
-            echo "Health-check attempts must be a positive integer." >&2
-            return 1
-            ;;
-    esac
+    require_positive_integer "$attempts" "Health-check attempts" || return 1
+    wait_for_relay_health "$port" "$attempts" "$delay" "$expected_instance" "$expected_version" "$expected_revision" "$expected_web_hash"
+}
 
-    for ((attempt = 1; attempt <= attempts; attempt++)); do
-        if health="$(wait_for_relay_health "$port" 1 0 "$expected_instance" "$expected_version" "$expected_revision" "$expected_web_hash")"; then
+# Unlike readiness, identity does not need Herdr, herdr-core or Rex to be running.
+# Empty expected values accept any reported value.
+wait_for_relay_identity() {
+    local binary="$1" port="$2" instance="$3" version="$4" revision="$5" web_hash="$6"
+    local health attempt
+
+    [ -n "$instance" ] || return 1
+    for ((attempt = 1; attempt <= 30; attempt++)); do
+        if health="$(curl -fsS --max-time 2 "http://127.0.0.1:$port/healthz" 2>/dev/null)" &&
+           printf '%s\n' "$health" | "$binary" verify-identity "$instance" "$version" "$revision" "$web_hash" 2>/dev/null; then
             printf '%s\n' "$health"
             return 0
         fi
-        if [ "$attempt" -lt "$attempts" ]; then
-            sleep "$delay"
-        fi
+        [ "$attempt" -eq 30 ] || sleep 1
     done
-
     return 1
 }
 
@@ -991,11 +1177,14 @@ report_inventory_failure() {
     fi
 }
 
+# Pass "identity" to accept the public route while Herdr, herdr-core or Rex is stopped.
 verify_public_readiness() {
-    local env_file="$1" health="$2"
-    local config hostname public attempt binary
-    [ -z "$(env_file_value "$env_file" HERDR_TAILSCALE_PORT)" ] || return 0
-    [ -z "$(gateway_urls "$env_file")" ] || return 0
+    local env_file="$1" health="$2" check="${3:-readiness}"
+    local config hostname public attempt binary path=readyz
+    if [ "$check" = identity ]; then
+        path=healthz
+    fi
+    [ "$(relay_transport "$env_file")" = cloudflare ] || return 0
     config="$(env_file_value "$env_file" CLOUDFLARED_CONFIG)"
     [ -n "$config" ] || return 0
     [ -f "$config" ] || return 1
@@ -1003,8 +1192,8 @@ verify_public_readiness() {
     valid_hostname "$hostname" || return 1
     binary="$(relay_binary)" || return 1
     for ((attempt = 1; attempt <= 15; attempt++)); do
-        if public="$(curl -fsS --proto '=https' --max-time 5 "https://$hostname/readyz" 2>/dev/null)" &&
-           printf '%s\n' "$public" | "$binary" verify-readiness \
+        if public="$(curl -fsS --proto '=https' --max-time 5 "https://$hostname/$path" 2>/dev/null)" &&
+           printf '%s\n' "$public" | "$binary" "verify-$check" \
                "$(json_string_field "$health" instance)" "$(json_string_field "$health" release_version)" \
                "$(json_string_field "$health" revision)" "$(json_string_field "$health" bundle_hash)"; then
             return 0
@@ -1017,6 +1206,17 @@ verify_public_readiness() {
 
 host_label() {
     hostname -s 2>/dev/null || hostname 2>/dev/null || echo relay
+}
+
+relay_host_label() {
+    if [ "$HERDR_RELAY_BACKEND" = hc ]; then
+        printf '%s (core)\n' "$(host_label)"
+        return
+    elif [ "$HERDR_RELAY_BACKEND" = rex ]; then
+        printf '%s (rex)\n' "$(host_label)"
+        return
+    fi
+    host_label
 }
 
 # The token passes through argv only for the short-lived compiled helper.
@@ -1174,7 +1374,7 @@ prompt_gateway_subscriptions() {
     done
 }
 
-# The HTTPS base for the gateway's own endpoints: /healthz, /probe, /whoami.
+# The HTTPS base for the gateway's own endpoints: /healthz, /probe.
 gateway_http_base() {
     case "$1" in
         wss://*) printf 'https://%s\n' "${1#wss://}" ;;
@@ -1187,17 +1387,7 @@ gateway_http_base() {
 # relay environment, so a typo or a dead host fails during setup rather than at
 # the first phone connection.
 gateway_answers_healthz() {
-    local body
-
-    if ! body="$(
-        curl --fail --silent --show-error \
-            --connect-timeout 3 \
-            --max-time 8 \
-            "$(gateway_http_base "$1")/healthz" 2>/dev/null
-    )"; then
-        return 1
-    fi
-    printf '%s\n' "$body" | grep -Eq '"ok"[[:space:]]*:[[:space:]]*true'
+    gateway_healthz_ms "$1" >/dev/null
 }
 
 # Round-trip milliseconds for a gateway's /healthz, or failure when it does not
@@ -1758,7 +1948,7 @@ print_phone_setup() {
     phone_setup_url_is_safe "$phone_url" || return 1
     qr_code="$(render_setup_qr "$phone_url")" || return 1
     if [ -n "$qr_code" ]; then
-        echo "  Scan this QR code with your phone camera:"
+        printf '  Scan with your phone to add %s\n' "$(relay_host_label)"
         echo ""
         printf '%s\n' "$qr_code"
         echo ""
@@ -1766,7 +1956,7 @@ print_phone_setup() {
         echo ""
         echo "  Or open this private setup link on your phone:"
     else
-        echo "  Open this private setup link on your phone:"
+        printf '  Open this private setup link on your phone to add %s:\n' "$(relay_host_label)"
     fi
     emit_phone_setup_url "$phone_url"
 }
@@ -1796,6 +1986,122 @@ print_setup_link_arming() {
         echo "  The relay is not running here; start it, then print the link again."
     fi
 }
+
+print_pairing() {
+    local env_file="$1"
+    local relay_url="$2"
+    local fallback_origin="$3"
+    local kind="$4"
+    local heading="$5"
+    local record_fallback="${6:-1}"
+    local fragment
+    local app_base
+    local armed=0
+
+    if [ -n "$relay_url" ]; then
+        fragment="$(build_setup_fragment "$HERDR_RELAY_TOKEN" "$(relay_host_label)" "$relay_url")" || return $?
+    else
+        fragment="$(build_transport_setup_fragment "$HERDR_RELAY_TOKEN" "$(relay_host_label)")" || return $?
+    fi
+    if [ "$kind" = gateway ]; then
+        app_base="$(gateway_phone_app_base_url "$env_file")" || return $?
+    else
+        app_base="$(choose_phone_app_base_url "$fallback_origin" "$env_file" "$kind")" || return $?
+    fi
+    if [ "$record_fallback" = 1 ] || [ "$app_base" != "$fallback_origin" ]; then
+        record_phone_app_origin "$app_base" "$env_file" || return $?
+    fi
+    arm_setup_link "$env_file" || armed=$?
+
+    echo "$heading"
+    echo ""
+    print_phone_setup "$app_base/#$fragment" || return $?
+    if [ -n "$fallback_origin" ] && [ "$app_base" != "$fallback_origin" ]; then
+        echo ""
+        echo "  Direct browser fallback:"
+        print_phone_setup_url "$fallback_origin/#$fragment" || return $?
+    fi
+    echo ""
+    print_setup_link_arming "$armed"
+}
+
+prepare_core_directory() {
+    local directory="$1" sentinel
+    if [ ! -e "$directory" ]; then
+        mkdir -p "$directory"
+        chmod 700 "$directory"
+    fi
+    sentinel="$directory/.herdr-mobile-relay-installation"
+    if [ ! -e "$sentinel" ] && [ ! -L "$sentinel" ] &&
+        [ -z "$(find "$directory" -mindepth 1 -maxdepth 1 -print -quit)" ]; then
+        (umask 077; printf 'product=herdr-mobile-relay\nroot=%s\n' "$(cd "$directory" && pwd -P)" > "$sentinel")
+    fi
+}
+
+resolve_relay_instance() {
+    local recorded="" selected="${HERDR_RELAY_BACKEND:-}" default_tailscale_port
+    if [ -n "${HERDR_RELAY_ENV:-}" ] && [ -f "$HERDR_RELAY_ENV" ]; then
+        recorded="$(env_file_value "$HERDR_RELAY_ENV" HERDR_RELAY_BACKEND)"
+    fi
+    if [ -n "$selected" ] && [ -n "$recorded" ] && [ "$selected" != "$recorded" ]; then
+        echo "HERDR_RELAY_BACKEND disagrees with $HERDR_RELAY_ENV." >&2
+        return 1
+    fi
+    HERDR_RELAY_BACKEND="${selected:-${recorded:-herdr}}"
+    case "$HERDR_RELAY_BACKEND" in
+        herdr)
+            RELAY_INSTANCE_SUFFIX=""
+            RELAY_DEFAULT_PORT=8375
+            default_tailscale_port=8443
+            ;;
+        hc)
+            RELAY_INSTANCE_SUFFIX="-hc"
+            RELAY_DEFAULT_PORT=8377
+            default_tailscale_port=8444
+            ;;
+        rex)
+            RELAY_INSTANCE_SUFFIX="-rex"
+            RELAY_DEFAULT_PORT=8379
+            default_tailscale_port=8445
+            ;;
+        *) echo "HERDR_RELAY_BACKEND must be herdr, hc or rex." >&2; return 1 ;;
+    esac
+    RELAY_INSTANCE_NAME="herdr-mobile-relay$RELAY_INSTANCE_SUFFIX"
+    RELAY_SYSTEMD_LABEL="$RELAY_INSTANCE_NAME.service"
+    RELAY_LAUNCHD_LABEL="com.$RELAY_SYSTEMD_LABEL"
+    RELAY_LOG_DIR="$HOME/Library/Logs/$RELAY_INSTANCE_NAME"
+    RELAY_CLOUDFLARED_CONFIG="$HOME/.cloudflared/config-$RELAY_INSTANCE_NAME.yml"
+    RELAY_TAILSCALE_PORT="${HERDR_TAILSCALE_PORT:-$default_tailscale_port}"
+    if [ "$HERDR_RELAY_BACKEND" != herdr ]; then
+        export HERDR_RELAY_ENV="${HERDR_RELAY_ENV:-${XDG_CONFIG_HOME:-$HOME/.config}/$RELAY_INSTANCE_NAME/relay.env}"
+        recorded="$(env_file_value "$HERDR_RELAY_ENV" HERDR_RELAY_BACKEND)"
+        if [ -n "$recorded" ] && [ "$recorded" != "$HERDR_RELAY_BACKEND" ]; then
+            echo "The $(relay_backend_name) relay requires its own environment: $HERDR_RELAY_ENV" >&2
+            return 1
+        fi
+        export HERDR_RELAY_PORT="${HERDR_RELAY_PORT:-$RELAY_DEFAULT_PORT}"
+        export HERDR_RELAY_PLUGIN_PORT="${HERDR_RELAY_PLUGIN_PORT:-$((RELAY_DEFAULT_PORT + 1))}"
+        unset HERDR_SOCKET_PATH HERDR_PLUGIN_CONFIG_DIR
+        if [ -n "$(gateway_urls "$HERDR_RELAY_ENV")" ]; then
+            echo "WebRTC gateway transport is not supported for $(relay_backend_name); use Tailscale or Cloudflare." >&2
+            return 1
+        fi
+    fi
+    export HERDR_RELAY_BACKEND
+}
+
+require_tui_backend() {
+    if [ "$HERDR_RELAY_BACKEND" != herdr ]; then
+        echo "This command is TUI-only; use the relay scripts directly for $(relay_backend_name)." >&2
+        return 1
+    fi
+}
+
+relay_host_slug() {
+    printf '%s%s\n' "$(host_label | tr '[:upper:]_' '[:lower:]-' | tr -cd 'a-z0-9-')" "$RELAY_INSTANCE_SUFFIX"
+}
+
+resolve_relay_instance || return 1
 
 require_supported_platform() {
     case "$(uname -s)" in

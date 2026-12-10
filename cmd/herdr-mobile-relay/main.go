@@ -13,11 +13,14 @@ import (
 	"strings"
 	"syscall"
 
+	herdrmobilerelay "github.com/0cv/herdr-mobile-relay"
+	"github.com/0cv/herdr-mobile-relay/internal/agentsession"
 	"github.com/0cv/herdr-mobile-relay/internal/app"
 	"github.com/0cv/herdr-mobile-relay/internal/appdeploy"
 	"github.com/0cv/herdr-mobile-relay/internal/config"
 	"github.com/0cv/herdr-mobile-relay/internal/eventhook"
 	"github.com/0cv/herdr-mobile-relay/internal/launchd"
+	"github.com/0cv/herdr-mobile-relay/internal/piintegration"
 	"github.com/0cv/herdr-mobile-relay/internal/readiness"
 	"github.com/0cv/herdr-mobile-relay/internal/release"
 	"github.com/0cv/herdr-mobile-relay/internal/setuphelper"
@@ -47,6 +50,19 @@ func run(args []string) (int, error) {
 		command, args = args[0], args[1:]
 	}
 	switch command {
+	case "agent-hooks":
+		if len(args) != 1 || (args[0] != "install" && args[0] != "uninstall" && args[0] != "status") {
+			return 2, errors.New("usage: herdr-mobile-relay agent-hooks install|uninstall|status")
+		}
+		return status(agentsession.Hooks(args[0], os.Stdout))
+	case "agent-session":
+		if len(args) > 0 && args[0] == "agy" {
+			defer fmt.Fprint(os.Stdout, "{}")
+		}
+		if len(args) == 1 {
+			agentsession.Run(args[0], os.Stdin)
+		}
+		return 0, nil
 	case "serve":
 		if len(args) != 0 {
 			return 2, errors.New("serve does not accept arguments")
@@ -54,7 +70,7 @@ func run(args []string) (int, error) {
 		return runServe()
 	case "version":
 		if len(args) == 1 && args[0] == "--json" {
-			data, _ := json.Marshal(map[string]string{"version": version, "revision": revision, "target": release.CurrentTarget()})
+			data, _ := json.Marshal(map[string]any{"version": version, "revision": revision, "target": release.CurrentTarget(), "backends": []string{"herdr", "hc", "rex"}})
 			fmt.Println(string(data))
 			return 0, nil
 		}
@@ -82,6 +98,11 @@ func run(args []string) (int, error) {
 			return 2, errors.New("usage: herdr-mobile-relay verify-readiness INSTANCE VERSION REVISION WEB_HASH")
 		}
 		return status(readiness.Verify(os.Stdin, readiness.Expected{Instance: args[0], Version: args[1], Revision: args[2], WebHash: args[3]}))
+	case "verify-identity":
+		if len(args) != 4 {
+			return 2, errors.New("usage: herdr-mobile-relay verify-identity INSTANCE VERSION REVISION WEB_HASH")
+		}
+		return status(readiness.VerifyIdentity(os.Stdin, readiness.Expected{Instance: args[0], Version: args[1], Revision: args[2], WebHash: args[3]}))
 	case "verify-public":
 		verifyFlags := flag.NewFlagSet("verify-public", flag.ContinueOnError)
 		verifyFlags.SetOutput(os.Stderr)
@@ -165,10 +186,16 @@ func run(args []string) (int, error) {
 		if len(args) == 0 {
 			return 2, errors.New("stable-state requires an operation")
 		}
-		return status(stablestate.Run(args, os.Stdout, os.Stderr))
+		return status(stablestate.Run(args, os.Stdout))
 	case "speech-voices":
 		err := speech.Run(context.Background(), args, os.Stdout, os.Stderr)
 		if errors.Is(err, speech.ErrUsage) {
+			return 2, err
+		}
+		return status(err)
+	case "pi-commands":
+		err := piintegration.Run(herdrmobilerelay.PiCommandBridge(), args, os.Stdout)
+		if errors.Is(err, piintegration.ErrUsage) {
 			return 2, err
 		}
 		return status(err)

@@ -54,6 +54,7 @@ func TestPrepareTargetReleaseDownloadsVerifiesAndChecksCompatibility(t *testing.
 	}
 	job := Job{
 		ReleaseRoot:    releaseRoot,
+		NativeBackend:  "hc",
 		TargetVersion:  "1.2.4",
 		TargetRevision: nextTestRevision,
 		StatePath:      filepath.Join(runtimeDir, "update-state.json"),
@@ -63,30 +64,14 @@ func TestPrepareTargetReleaseDownloadsVerifiesAndChecksCompatibility(t *testing.
 		t.Fatal(err)
 	}
 	defer os.RemoveAll(staged.Root)
+	if filepath.Dir(staged.Root) != filepath.Join(releaseRoot, "releases") {
+		t.Fatalf("native release staged outside releases: %s", staged.Root)
+	}
 	if staged.Manifest.Version != job.TargetVersion || staged.Manifest.Revision != job.TargetRevision {
 		t.Fatalf("staged manifest = %#v", staged.Manifest)
 	}
 	if _, err := os.Stat(filepath.Join(staged.Root, "release", "web", "index.html")); err != nil {
 		t.Fatalf("staged web bundle: %v", err)
-	}
-}
-
-func TestExtractReleaseArchiveRejectsPathTraversal(t *testing.T) {
-	root := t.TempDir()
-	archivePath := filepath.Join(root, "malicious.tar.gz")
-	archive := singleFileArchive(t, "../escaped", []byte("no"))
-	if err := os.WriteFile(archivePath, archive, 0o600); err != nil {
-		t.Fatal(err)
-	}
-	destination := filepath.Join(root, "release")
-	if err := os.Mkdir(destination, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	if err := extractReleaseArchive(archivePath, destination); err == nil || !strings.Contains(err.Error(), "escapes") {
-		t.Fatalf("path traversal error = %v", err)
-	}
-	if _, err := os.Stat(filepath.Join(root, "escaped")); !os.IsNotExist(err) {
-		t.Fatalf("path traversal created a file: %v", err)
 	}
 }
 
@@ -133,26 +118,6 @@ func releaseArchive(t *testing.T, root string) []byte {
 		return closeErr
 	})
 	if err != nil {
-		t.Fatal(err)
-	}
-	if err := archive.Close(); err != nil {
-		t.Fatal(err)
-	}
-	if err := compressed.Close(); err != nil {
-		t.Fatal(err)
-	}
-	return buffer.Bytes()
-}
-
-func singleFileArchive(t *testing.T, name string, contents []byte) []byte {
-	t.Helper()
-	var buffer bytes.Buffer
-	compressed := gzip.NewWriter(&buffer)
-	archive := tar.NewWriter(compressed)
-	if err := archive.WriteHeader(&tar.Header{Name: name, Mode: 0o600, Size: int64(len(contents)), Typeflag: tar.TypeReg}); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := archive.Write(contents); err != nil {
 		t.Fatal(err)
 	}
 	if err := archive.Close(); err != nil {

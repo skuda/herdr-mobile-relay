@@ -3,23 +3,23 @@ import { createConnection, createServer } from 'node:net';
 import { mkdtemp, mkdir, rm, chmod, lstat, symlink, writeFile } from 'node:fs/promises';
 import { join, relative } from 'node:path';
 import { tmpdir } from 'node:os';
-import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { fileURLToPath } from 'node:url';
 import redactionCases from '../contracts/fixtures/pi_provenance_redaction.json';
-import bridge, { createCatalog, normalizeCommands, startBridge, instanceIdentity } from '../relay/pi-command-bridge/bridge.mjs';
+import bridge, { createCatalog, normalizeCommands, startBridge, instanceIdentity, bridgeIdentity } from '../relay/pi-command-bridge/bridge.mjs';
 import { herdrSocketFixture } from './fixtures/pi-herdr-socket.mjs';
+import { nodeTestTimeout, spawnNode } from './fixtures/pi-node-process.mjs';
 
 const sourceInfo = { path: '/fixture/extension.ts', source: 'npm:test', scope: 'user', origin: 'package' };
 const entry = (name, source = 'extension', info = sourceInfo) => ({ name, source, sourceInfo: info, description: `${name} description`, handler: () => { throw new Error('must not execute'); }, body: 'secret prompt body' });
 const identity = { instance: 'a'.repeat(64), pane: 'pane', session: 'session', pid: process.pid };
-function query(path, target = identity, operation = 'catalog') {
+function query(path, target = identity, operation = 'catalog', challenge = 'b'.repeat(32)) {
   return new Promise((resolve, reject) => {
     const socket = createConnection(path);
     let response = '';
     socket.setTimeout(1500, () => socket.destroy(new Error('timeout')));
     socket.on('error', reject);
-    socket.on('connect', () => socket.write(`${JSON.stringify({ ...target, operation, challenge: 'b'.repeat(32) })}\n`));
+    socket.on('connect', () => socket.write(`${JSON.stringify({ ...target, operation, challenge })}\n`));
     socket.on('data', data => { response += data; });
     socket.on('end', () => { try { resolve(JSON.parse(response)); } catch { reject(new Error('empty or malformed response')); } });
   });
@@ -56,6 +56,16 @@ test('socket queries current metadata, rejects identity mismatch and concurrent 
   const path = join(directory, `${process.pid}.sock`);
   try {
     expect((await lstat(path)).mode & 0o777).toBe(0o600);
+    const anonymous = { ...identity, session: undefined };
+    const discovered = await query(path, anonymous, 'identity');
+    expect(discovered).toEqual({ ...identity, incarnation: discovered.incarnation, challenge: 'b'.repeat(32) });
+    for (const patch of [{ instance: 'wrong' }, { pane: 'wrong' }, { pid: 0 }]) {
+      await expect(query(path, { ...anonymous, ...patch }, 'identity')).rejects.toThrow();
+    }
+    await expect(query(path, anonymous, 'identity', 'bad')).rejects.toThrow();
+    for (const operation of ['catalog', 'prompt_capability', 'send_prompt_unconfirmed']) {
+      await expect(query(path, anonymous, operation)).rejects.toThrow();
+    }
     const first = await query(path);
     commands = [entry('second')];
     const second = await query(path);
@@ -99,12 +109,10 @@ test('redacts authenticated package provenance before bridge serialization', asy
 
 test('Node subprocess survives null and malformed request frames and serves a later valid request', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'pi-node-'));
-  const child = spawn('node', ['--unhandled-rejections=strict', fileURLToPath(new URL('./fixtures/pi-bridge-server.mjs', import.meta.url)), identity.instance, identity.pane, identity.session, directory], { stdio: ['ignore', 'pipe', 'pipe'] });
-  const exited = once(child, 'exit');
-  let errors = '';
-  child.stderr.on('data', data => { errors += data; });
+  const bridgeProcess = spawnNode(['--unhandled-rejections=strict', fileURLToPath(new URL('./fixtures/pi-bridge-server.mjs', import.meta.url)), identity.instance, identity.pane, identity.session, directory]);
+  const { child, output } = bridgeProcess;
   try {
-    await Promise.race([once(child.stdout, 'data'), exited.then(() => { throw new Error('Bridge exited before ready'); })]);
+    await bridgeProcess.waitForStdout('ready\n');
     const path = join(directory, `${child.pid}.sock`);
     for (const frame of ['null', '[]', '"text"', '12', '{']) {
       await new Promise((resolve, reject) => {
@@ -116,13 +124,12 @@ test('Node subprocess survives null and malformed request frames and serves a la
       expect(child.exitCode).toBeNull();
       expect((await query(path, { ...identity, pid: child.pid })).status).toBe('available');
     }
-    expect(errors).toBe('');
+    expect(output.stderr).toBe('');
   } finally {
-    child.kill('SIGTERM');
-    await exited;
+    await bridgeProcess.stop();
     await rm(directory, { recursive: true, force: true });
   }
-});
+}, nodeTestTimeout);
 
 test('passes request signals and recovers metadata discovery without accumulating stalled autocomplete work', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'pi-cancellation-'));
@@ -234,6 +241,80 @@ test('names one instance for a socket reached through symbolic links', async () 
     }
   } finally {
     await new Promise(resolve => server.close(resolve));
+    await rm(fixture, { recursive: true, force: true });
+  }
+});
+
+test('selects complete terminal namespaces without mixing or falling back', () => {
+  const herdr = { HERDR_PANE_ID: 'pane', HERDR_SOCKET_PATH: '/herdr.sock' };
+  const hc = { HC_TERMINAL_ID: 't4', HC_TERMINAL_SOCKET: '/core.sock' };
+  const coreIdentity = { pane: 't4', socketPath: '/core.sock' };
+  const tuiIdentity = { pane: 'pane', socketPath: '/herdr.sock' };
+  const rex = { REX_BLOCK: 'block:12345678-1234-abcd-abcd-123456789abc', REX_SERVER: 'unix:///tmp/Rex%20Server/s.sock' };
+  expect(bridgeIdentity(rex)).toEqual({ pane: rex.REX_BLOCK, socketPath: '/tmp/Rex Server/s.sock' });
+  expect(bridgeIdentity({ ...rex, REX_SERVER: 'unix:///tmp/link/../s.sock?q=1' })?.socketPath).toBe('/tmp/link/../s.sock');
+  expect(bridgeIdentity({ ...rex, ...herdr })).toEqual(tuiIdentity);
+  expect(bridgeIdentity({ ...rex, ...hc })).toEqual(coreIdentity);
+  expect(bridgeIdentity({ ...rex, HERDR_SOCKET_PATH: '/herdr.sock' })).toBeNull();
+  expect(bridgeIdentity({ ...rex, HC_TERMINAL_ID: 't4' })).toBeNull();
+  for (const REX_BLOCK of ['', 'block:../x', rex.REX_BLOCK.toUpperCase()]) {
+    expect(bridgeIdentity({ ...rex, REX_BLOCK })).toBeNull();
+  }
+  for (const REX_SERVER of ['', '/tmp/s.sock', 'https:///tmp/s.sock', 'unix://', 'unix:///%xz']) {
+    expect(bridgeIdentity({ ...rex, REX_SERVER })).toBeNull();
+  }
+  expect(bridgeIdentity(hc)).toEqual(coreIdentity);
+  expect(bridgeIdentity({ ...herdr, ...hc })).toEqual(coreIdentity);
+  expect(bridgeIdentity({ ...herdr, HC_TERMINAL_ID: 't4' })).toBeNull();
+  expect(bridgeIdentity({ ...herdr, HC_TERMINAL_SOCKET: '/core.sock' })).toBeNull();
+  expect(bridgeIdentity({ ...herdr, ...hc, HC_TERMINAL_ID: '' })).toBeNull();
+  expect(bridgeIdentity({ ...herdr, ...hc, HC_TERMINAL_SOCKET: '' })).toBeNull();
+  expect(bridgeIdentity({ ...herdr, ...hc, HC_TERMINAL_ID: 'x'.repeat(161) })).toBeNull();
+  expect(bridgeIdentity({ ...hc, HC_TERMINAL_ID: 'x'.repeat(160) })?.pane).toHaveLength(160);
+  expect(bridgeIdentity({ ...herdr, HC_SESSION: 'cli', HC_SCOPE: 'scope' })).toEqual(tuiIdentity);
+  expect(bridgeIdentity({ ...herdr, HC_TERMINAL_ID: '', HC_TERMINAL_SOCKET: '' })).toEqual(tuiIdentity);
+  expect(bridgeIdentity(herdr)).toEqual(tuiIdentity);
+});
+
+test('session registration validates the HC socket and never falls back to HERDR', async () => {
+  const herdr = await herdrSocketFixture();
+  const core = await herdrSocketFixture();
+  const fixture = await mkdtemp(join(tmpdir(), 'pi-core-'));
+  const file = join(fixture, 'file');
+  await writeFile(file, '');
+  const keys = ['HC_TERMINAL_ID', 'HC_TERMINAL_SOCKET', 'HERDR_PANE_ID', 'HERDR_SOCKET_PATH'];
+  const saved = keys.map(key => process.env[key]);
+  const tty = process.stdin.isTTY;
+  process.stdin.isTTY = true;
+  process.env.HERDR_PANE_ID = 'stale';
+  process.env.HERDR_SOCKET_PATH = herdr.path;
+  const instance = await instanceIdentity(core.path);
+  const directory = `/tmp/herdr-pi-${process.getuid()}-${instance.slice(0, 16)}`;
+  try {
+    for (const socketPath of [join(fixture, 'missing.sock'), file, core.path]) {
+      process.env.HC_TERMINAL_ID = 't4';
+      process.env.HC_TERMINAL_SOCKET = socketPath;
+      const handlers = {};
+      let registered = false;
+      bridge({ on: (event, handler) => { handlers[event] = handler; }, getCommands: () => [] });
+      const ctx = { mode: 'tui', isIdle: () => true,
+        sessionManager: { getSessionId: () => 'session', getSessionFile: () => '/fixture/session.jsonl', getLeafId: () => null, getEntry: () => undefined },
+        ui: { addAutocompleteProvider: () => { registered = true; } } };
+      try {
+        await handlers.session_start({}, ctx);
+        expect(registered).toBe(socketPath === core.path);
+        if (registered) {
+          const response = await query(join(directory, `${process.pid}.sock`), { ...identity, instance, pane: 't4' });
+          expect(response.pane).toBe('t4');
+        }
+      } finally { await handlers.session_shutdown(); }
+    }
+  } finally {
+    process.stdin.isTTY = tty;
+    keys.forEach((key, index) => { if (saved[index] === undefined) delete process.env[key]; else process.env[key] = saved[index]; });
+    await herdr.close();
+    await core.close();
+    await rm(directory, { recursive: true, force: true });
     await rm(fixture, { recursive: true, force: true });
   }
 });

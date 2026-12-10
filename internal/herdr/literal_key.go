@@ -16,19 +16,26 @@ func ValidateFilterText(text string) error {
 		return fmt.Errorf("filter text must contain 1–32 supported characters and must not end with a space")
 	}
 	for _, character := range text {
-		if _, err := literalKeyName(string(character)); err != nil {
+		if err := ValidateLiteralKey(string(character)); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
+func ValidateLiteralKey(character string) error {
+	if len(character) != 1 || !strings.Contains("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_/+:()[] ", character) {
+		return ErrUnsupportedLiteralKey
+	}
+	return nil
+}
+
 func literalKeyName(character string) (string, error) {
+	if err := ValidateLiteralKey(character); err != nil {
+		return "", err
+	}
 	if character == " " {
 		return "Space", nil
-	}
-	if len(character) != 1 || !strings.ContainsRune("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789.-_/+:()[]", rune(character[0])) {
-		return "", ErrUnsupportedLiteralKey
 	}
 	return character, nil
 }
@@ -43,32 +50,8 @@ func (c *Client) SendLiteralKey(ctx context.Context, paneID, character string) e
 	if c == nil || c.api == nil || paneID == "" {
 		return fmt.Errorf("%w: pane is required", ErrInvalidPaneInput)
 	}
-	if err := ctx.Err(); err != nil {
-		return errors.Join(ErrNotStarted, err)
-	}
-	api := c.api
-	api.mu.Lock()
-	defer api.mu.Unlock()
-	if err := ctx.Err(); err != nil {
-		return errors.Join(ErrNotStarted, err)
-	}
-	_ = api.closeLocked()
-	if err := api.connect(ctx); err != nil {
-		return errors.Join(ErrNotStarted, err)
-	}
-	response, wrote, err := api.requestConnected(ctx, "pane.send_keys", map[string]any{
+	return c.api.requestResult(ctx, "pane.send_keys", map[string]any{
 		"pane_id": paneID,
 		"keys":    []string{key},
-	})
-	_ = api.closeLocked()
-	if err != nil {
-		if wrote {
-			return errors.Join(ErrDispatchedUnknown, err)
-		}
-		return errors.Join(ErrNotStarted, err)
-	}
-	if response.Result.Type != "ok" {
-		return errors.Join(ErrDispatchedUnknown, fmt.Errorf("Herdr socket API returned %q for pane.send_keys", response.Result.Type))
-	}
-	return nil
+	}, "ok", nil)
 }

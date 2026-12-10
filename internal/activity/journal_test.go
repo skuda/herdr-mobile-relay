@@ -1,13 +1,26 @@
 package activity
 
 import (
-	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestMilliTimestampRequiresMilliseconds(t *testing.T) {
+	var stamp MilliTimestamp
+	if err := json.Unmarshal([]byte("1700000000123"), &stamp); err != nil || stamp != 1700000000123 {
+		t.Fatalf("timestamp = %d, error = %v", stamp, err)
+	}
+	encoded, err := json.Marshal(stamp)
+	if err != nil || string(encoded) != "1700000000123" {
+		t.Fatalf("encoded timestamp = %s, error = %v", encoded, err)
+	}
+	if err := json.Unmarshal([]byte(`"2023-11-14T22:13:20Z"`), &stamp); err == nil {
+		t.Fatal("string timestamp was accepted")
+	}
+}
 
 func TestAppendAndRecent(t *testing.T) {
 	dir := t.TempDir()
@@ -58,6 +71,79 @@ func TestPersistenceAcrossRestart(t *testing.T) {
 	}
 	if recent[0].Summary != "persisted" {
 		t.Errorf("summary = %q, want persisted", recent[0].Summary)
+	}
+}
+
+func TestJournalFileHoldsNoAgentText(t *testing.T) {
+	dir := t.TempDir()
+	j, err := OpenJournal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	question := NewEntry("question", "attention", "Deploy the PRIVATE_QUESTION fix?", "p1", "pi", "proj", "")
+	question.StoredSummary = "Agent needs an answer"
+	question.Extract = "PRIVATE_PROMPT"
+	stale := NewEntry("working", "working", "pi started working", "p1", "pi", "proj", "")
+	reply := NewEntry("finished", "completed", "pi completed", "p1", "pi", "proj", "")
+	reply.Extract = "PRIVATE_REPLY"
+	for _, entry := range []Entry{question, stale, reply} {
+		if err := j.Append(entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	recent := j.Recent(10)
+	if recent[0].Summary != question.Summary || recent[0].Extract != "PRIVATE_PROMPT" || recent[2].Extract != "PRIVATE_REPLY" {
+		t.Fatalf("in-memory entries lost their text: %+v", recent)
+	}
+	assertNoPrivateText := func() {
+		t.Helper()
+		data, err := os.ReadFile(filepath.Join(dir, "activity.jsonl"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(data), "PRIVATE_") {
+			t.Fatalf("journal file holds agent text: %s", data)
+		}
+	}
+	assertNoPrivateText()
+	if err := j.Discard(stale.ID); err != nil {
+		t.Fatal(err)
+	}
+	assertNoPrivateText()
+
+	reopened, err := OpenJournal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	recent = reopened.Recent(10)
+	if len(recent) != 2 || recent[0].Summary != "Agent needs an answer" || recent[0].Extract != "" ||
+		recent[1].Summary != "pi completed" || recent[1].Extract != "" {
+		t.Fatalf("reopened entries = %+v, want labels without text", recent)
+	}
+}
+
+func TestOpenRemovesTextFromJournalFile(t *testing.T) {
+	dir := t.TempDir()
+	entry := NewEntry("finished", "completed", "pi completed", "p1", "pi", "proj", "")
+	entry.Extract = "PRIVATE_REPLY"
+	line, err := encodeEntry(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "activity.jsonl")
+	if err := os.WriteFile(path, line, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenJournal(dir); err != nil {
+		t.Fatal(err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(data), "PRIVATE_REPLY") || !strings.Contains(string(data), entry.ID) {
+		t.Fatalf("journal file = %s, want the entry without its text", data)
 	}
 }
 
@@ -151,24 +237,6 @@ func TestAppendEnforcesSerializedByteLimit(t *testing.T) {
 	}
 }
 
-func TestWorkerReturnsPersistedNormalizedEntry(t *testing.T) {
-	j, err := OpenJournal(t.TempDir())
-	if err != nil {
-		t.Fatal(err)
-	}
-	worker := NewWorker(j)
-	defer worker.Close(context.Background())
-	entry := NewEntry("prompt", "sent", "Prompt sent", "p1", "", "", "r1")
-	entry.Extract = strings.Repeat("x", maxExtractChars+10)
-	committed, err := worker.Commit(context.Background(), ActivityCommitRequested{Sequence: 1, Entry: entry})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if committed.Entry.Extract != j.Recent(1)[0].Extract {
-		t.Fatal("worker returned a different entry than the journal persisted")
-	}
-}
-
 func TestJournalFileCreated(t *testing.T) {
 	dir := t.TempDir()
 	j, _ := OpenJournal(dir)
@@ -180,7 +248,7 @@ func TestJournalFileCreated(t *testing.T) {
 	}
 }
 
-func TestDiscardPersistsWithoutLeavingTombstone(t *testing.T) {
+func TestDiscardPersistsAcrossRestart(t *testing.T) {
 	dir := t.TempDir()
 	journal, err := OpenJournal(dir)
 	if err != nil {
@@ -201,71 +269,12 @@ func TestDiscardPersistsWithoutLeavingTombstone(t *testing.T) {
 	if len(recent) != 1 || recent[0].ID != retained.ID {
 		t.Fatalf("recent = %+v, want only retained entry", recent)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "activity.tombstones")); !os.IsNotExist(err) {
-		t.Fatalf("tombstone cleanup error = %v, want file absent", err)
-	}
 	reopened, err := OpenJournal(dir)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if recent := reopened.Recent(10); len(recent) != 1 || recent[0].ID != retained.ID {
 		t.Fatalf("reopened recent = %+v, want only retained entry", recent)
-	}
-}
-
-func TestLegacyTombstoneRecoveryFiltersStaleEntry(t *testing.T) {
-	dir := t.TempDir()
-	stale := NewEntry("blocked", "attention", "stale", "p1", "", "", "")
-	current := NewEntry("finished", "completed", "current", "p1", "", "", "")
-	writeJournalFixture(t, dir, stale, current)
-	if err := os.WriteFile(
-		filepath.Join(dir, "activity.tombstones"),
-		[]byte(stale.ID+"\n"),
-		0o600,
-	); err != nil {
-		t.Fatal(err)
-	}
-
-	journal, err := OpenJournal(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	recent := journal.Recent(10)
-	if len(recent) != 1 || recent[0].ID != current.ID {
-		t.Fatalf("recovered recent = %+v, want only current entry", recent)
-	}
-	if _, err := os.Stat(filepath.Join(dir, "activity.tombstones")); !os.IsNotExist(err) {
-		t.Fatalf("recovered tombstone cleanup error = %v, want file absent", err)
-	}
-}
-
-func TestClearCrashWindowRecoversAsEmpty(t *testing.T) {
-	dir := t.TempDir()
-	first := NewEntry("prompt", "sent", "first", "p1", "", "", "")
-	second := NewEntry("approval", "approved", "second", "p1", "", "", "")
-	writeJournalFixture(t, dir, first, second)
-	tombstones := strings.Join([]string{first.ID, second.ID, ""}, "\n")
-	if err := os.WriteFile(
-		filepath.Join(dir, "activity.tombstones"),
-		[]byte(tombstones),
-		0o600,
-	); err != nil {
-		t.Fatal(err)
-	}
-
-	journal, err := OpenJournal(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if recent := journal.Recent(10); len(recent) != 0 {
-		t.Fatalf("recovered clear has %d entries, want 0", len(recent))
-	}
-	data, err := os.ReadFile(filepath.Join(dir, "activity.jsonl"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(data) != 0 {
-		t.Fatalf("recovered clear journal = %q, want empty", data)
 	}
 }
 
@@ -284,21 +293,5 @@ func TestCorruptJournalSkipsBadLines(t *testing.T) {
 	}
 	if entries := j.Recent(10); len(entries) != 0 {
 		t.Fatalf("expected 0 entries after skipping corrupt line, got %d", len(entries))
-	}
-}
-
-func writeJournalFixture(t *testing.T, dir string, entries ...Entry) {
-	t.Helper()
-	var data []byte
-	for _, entry := range entries {
-		line, err := json.Marshal(entry)
-		if err != nil {
-			t.Fatal(err)
-		}
-		data = append(data, line...)
-		data = append(data, '\n')
-	}
-	if err := os.WriteFile(filepath.Join(dir, "activity.jsonl"), data, 0o600); err != nil {
-		t.Fatal(err)
 	}
 }

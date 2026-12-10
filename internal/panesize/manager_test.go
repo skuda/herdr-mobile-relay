@@ -310,7 +310,7 @@ func newFixture(t *testing.T) *fixture {
 		ops:   &fakeOps{devices: map[string]*fakeDevice{}},
 		logs:  &logRecorder{},
 	}
-	f.m = newManager(f.herdr, f.ttys, f.ops, LeaseTTL, ReleaseGrace, clock.Now, slog.New(f.logs))
+	f.m = newManager(f.herdr, f.ttys, f.ops, clock.Now, slog.New(f.logs))
 	f.m.opTimeout = time.Second
 	return f
 }
@@ -1138,6 +1138,43 @@ func TestLapsedRowLeaseRestoresHeightOnly(t *testing.T) {
 	}
 }
 
+func TestLeaseNeverMakesThePaneLargerThanItsOwnSize(t *testing.T) {
+	f := newFixture(t)
+	device := f.addPane("pane-1", 321, "/dev/pts/7", 1)
+	if columns, rows := f.acquire("client-a", "pane-1", 160, 60); columns != 120 || rows != 40 {
+		t.Fatalf("Acquire() = %dx%d, want the pane's own 120x40", columns, rows)
+	}
+	if columns, rows, ok := f.m.ReadGeometry("client-a", "pane-1"); !ok || columns != 120 || rows != 40 {
+		t.Fatalf("ReadGeometry() = %dx%d, %v, want the applied 120x40", columns, rows, ok)
+	}
+	if got := f.writes(device); len(got) != 0 {
+		t.Fatalf("a lease larger than the pane wrote the terminal: %+v", got)
+	}
+	// The laptop shrinks the pane while the large lease is held.
+	f.setSize(device, 100, 30)
+	f.clock.Advance(10 * time.Second)
+	if columns, rows := f.acquire("client-a", "pane-1", 160, 60); columns != 100 || rows != 30 {
+		t.Fatalf("renewal = %dx%d, want the shrunk 100x30", columns, rows)
+	}
+	f.acquire("client-b", "pane-1", 60, 0)
+	if err := f.m.ReleaseClient(context.Background(), "client-b"); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.m.Release(context.Background(), "client-a", "pane-1", true); err != nil {
+		t.Fatal(err)
+	}
+	want := []Winsize{
+		{Columns: 60, Rows: 30, XPixel: 960, YPixel: 640},
+		{Columns: 100, Rows: 30, XPixel: 960, YPixel: 640},
+	}
+	if got := f.writes(device); !slices.Equal(got, want) {
+		t.Fatalf("writes = %+v, want %+v", got, want)
+	}
+	if f.tracked() != 0 {
+		t.Fatalf("tracked = %d after the last lease ended", f.tracked())
+	}
+}
+
 func TestMultipleClientsApplyMinimumAndRestoreWhenLastLeaves(t *testing.T) {
 	f := newFixture(t)
 	device := f.addPane("pane-1", 321, "/dev/pts/7", 1)
@@ -1192,6 +1229,30 @@ func TestReleaseGraceVersusImmediate(t *testing.T) {
 	}
 	if got := f.size(device); got.Columns != 120 || f.tracked() != 0 {
 		t.Fatalf("immediate release did not restore at once: %+v", got)
+	}
+}
+
+func TestLeasedRequiresCurrentTerminalAndUnexpiredOwner(t *testing.T) {
+	f := newFixture(t)
+	f.addPane("pane-1", 321, "/dev/pts/7", 1)
+	const terminal = "terminal-pane-1"
+	f.acquire("client-a", "pane-1", 80, 0)
+	if !f.m.Leased("pane-1", terminal) || f.m.Leased("pane-1", "replacement") {
+		t.Fatal("lease was not bound to its terminal")
+	}
+	if err := f.m.Release(t.Context(), "client-a", "pane-1", false); err != nil {
+		t.Fatal(err)
+	}
+	if f.m.Leased("pane-1", terminal) || f.tracked() != 1 {
+		t.Fatal("resize grace should not hold a lease")
+	}
+	f.acquire("client-a", "pane-1", 80, 0)
+	if !f.m.Leased("pane-1", terminal) {
+		t.Fatal("lease was not renewed")
+	}
+	f.sweepFor(LeaseTTL, LeaseTTL)
+	if f.m.Leased("pane-1", terminal) {
+		t.Fatal("expired lease is still active")
 	}
 }
 

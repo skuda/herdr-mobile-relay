@@ -1,43 +1,41 @@
 <script lang="ts">
-  import { onMount } from 'svelte';
+  import { productName } from '$lib/wire-normalizers';
+  import { onMount, tick } from 'svelte';
   import { get } from 'svelte/store';
   import ActivityDetail from '$components/ActivityDetail.svelte';
-  import ActivityView from '$components/ActivityView.svelte';
+  import { agentDisplayName } from '$components/AgentLogo.svelte';
   import AgentList from '$components/AgentList.svelte';
   import AgentRail from '$components/AgentRail.svelte';
   import GlobalJump from '$components/GlobalJump.svelte';
   import LockScreen from '$components/LockScreen.svelte';
   import ManageDialog from '$components/ManageDialog.svelte';
   import SettingsView from '$components/SettingsView.svelte';
+  import StatusMark from '$components/StatusMark.svelte';
   import TerminalView from '$components/TerminalView.svelte';
   import UpdateProgressDialog from '$components/UpdateProgressDialog.svelte';
   import WorkspaceInspector from '$components/WorkspaceInspector.svelte';
   import WorkspaceManager from '$components/WorkspaceManager.svelte';
+  import AppDialog from '$components/ui/AppDialog.svelte';
   import Button from '$components/ui/Button.svelte';
   import Toast from '$components/ui/Toast.svelte';
-  import { agentOpeningView, hasConversationHistory } from '$lib/agent-view';
+  import { agentOpeningRoute } from '$lib/agent-navigation';
+  import { hasConversationHistory } from '$lib/agent-view';
   import { activityForNotification } from '$lib/activity';
+  import { observeAgentAttention } from '$lib/attention.svelte';
   import {
     agentContextLabel,
-    agentNeedsInspection,
-    agentNeedsResponse,
     agentStatusGroup,
-    agentStatusTone,
-    attentionKind,
-    approvalPromptPreview,
+    agentStatusMarks,
     displayName,
+    homeAgentLabel,
     hostLabel,
   } from '$lib/agents';
-  import { APP_ASSET_VERSION, APP_BUILD_ID, APP_VERSION } from '$lib/config';
-  import {
-    defaultAgentView,
-    initializePreferences,
-    paneAgentViewOverrides,
-  } from '$lib/preferences';
+  import { APP_ASSET_VERSION, APP_BUILD_ID } from '$lib/config';
+  import { initializePreferences } from '$lib/preferences';
   import { initializeSpeech, stopSpeech } from '$lib/speech';
-  import { initializePush, notificationsEnabled, pushOptedIn, showPageNotification } from '$lib/push';
-  import { parsePushOpenTarget, RELAY_PROTOCOL_VERSION } from '$lib/protocol';
-  import { targetRefForAgent, targetRefMatchesAgent } from '$lib/resource-id';
+  import { initializePush } from '$lib/push';
+  import { createPushOpenRouter } from '$lib/push-open';
+  import { targetRefForAgent, targetRefMatchesAgent, targetStoreKey } from '$lib/resource-id';
   import {
     closeCurrentView,
     currentView,
@@ -46,25 +44,26 @@
     navigate,
     replaceView,
     routeNotificationUrl,
-    viewUrl,
   } from '$lib/router';
   import { initializeDeviceSecurity, securityState } from '$lib/security';
-  import { relayStore } from '$lib/store';
+  import { agentInventoryReady, relayStore } from '$lib/store';
+  import { canStopTurn, stopTurnMessage } from '$lib/turn-feedback';
+  import { connectionMarks, relayStatusMark } from '$lib/status-marks';
   import {
     AppReloadHeld,
     appUpdateStatus,
-    clearPendingRelayUpdate,
     importOrReload,
     initializeAppUpdates,
-    pendingRelayUpdate,
-    relayServesCurrentOrigin,
-    reloadHeldMessage,
-    reloadUpdatedSameOriginApp,
-    type PhoneAppTarget,
   } from '$lib/updates';
-  import type { Agent, ConversationPage, NotificationTarget } from '$lib/types';
+  import { createRelayUpdateObserver, settingsUpdateLabel } from '$lib/update-reload';
+  import { createViewedPaneReporter } from '$lib/viewed-pane';
+  import type { Agent, ConversationPage, FrontendTargetRef, NotificationTarget } from '$lib/types';
   import type { ViewState } from '$lib/router';
+  import type { WorkspaceFileTarget } from '$lib/workspace-inspection';
+  import type { LoadSyntax } from '$lib/code-reading';
 
+  let syntaxRequest: ReturnType<LoadSyntax> | undefined;
+  const loadSyntax: LoadSyntax = () => syntaxRequest ??= import('$lib/syntax-colours').then(module => module.scanCode, () => null);
   const relays = relayStore.relayConfigs;
   const connections = relayStore.connections;
   const agents = relayStore.agents;
@@ -72,28 +71,28 @@
   const activities = relayStore.activities;
   const frames = relayStore.terminalFrames;
   const responding = relayStore.responding;
-  const appUpdates = appUpdateStatus;
 
   let manageOpen = $state(false);
-  // Bound so the header's Find control can open the terminal's own find bar.
-  let terminalView = $state<{ openFind: () => void } | null>(null);
+  let terminalView = $state<TerminalView>();
+  let historyView = $state<ReturnType<NonNullable<typeof conversationHistoryComponent>>>();
+  let moreOpen = $state(false);
+  let moreTrigger = $state<HTMLButtonElement>();
+  let headerHeading = $state<HTMLHeadingElement>();
+  let blockedChoice = $state.raw<{ agent: Agent; target: FrontendTargetRef }>();
   let jumpOpen = $state(false);
   let workspaceOpen = $state(false);
+  let workspaceFileTarget = $state.raw<WorkspaceFileTarget | null>(null);
   let workspaceDisclosure = $state<Record<string, boolean>>({});
-  let lastBlocked = new Set<string>();
   let previousView = '';
   let terminalUnavailable = $state(false);
-  const typedPushOpens = new Set<string>();
-  const typedPushTimeouts = new Map<string, ReturnType<typeof setTimeout>>();
-  const automaticUpdateChecks = new Set<string>();
-  const awaitedDeployments = new Set<string>();
+  const pushOpenRouter = createPushOpenRouter();
+  const reportViewedPane = createViewedPaneReporter();
+  const observeRelayUpdates = createRelayUpdateObserver();
   let visibilityRevision = $state(0);
   let conversationHistoryComponent = $state<typeof import('$components/ConversationHistory.svelte')['default'] | null>(null);
   let conversationHistoryFailedRoute = $state.raw<ViewState | null>(null);
   let conversationHistoryFailure = $state('');
   let conversationHistoryLoading = false;
-  let viewedRelayId = '';
-  let viewedTargetSignature = '';
 
   const activeAgent = $derived.by(() => {
     const view = $currentView;
@@ -112,6 +111,14 @@
       .map((relay) => relay.id));
   });
   const activeConnection = $derived(activeAgent ? $connections.get(activeAgent.relay_id) : null);
+  const activeRelayReady = $derived(agentInventoryReady(activeConnection));
+  const activeTarget = $derived.by(() => {
+    const target = activeAgent && targetRefForAgent(activeAgent);
+    return target && targetStoreKey(target);
+  });
+  const stopTurnAvailable = $derived(activeAgent && activeTarget && activeRelayReady
+    && canStopTurn(activeAgent, activeConnection?.capabilities, relayStore.deviceCredential(activeAgent.relay_id)?.role));
+  const stoppingTurns = $state<Record<string, true>>({});
   const conversationHistoryAvailable = $derived(hasConversationHistory(activeAgent, activeConnection));
   $effect(() => {
     if ($currentView.view !== 'history' || !activeAgent || conversationHistoryComponent
@@ -148,26 +155,19 @@
   const inventoryLoading = $derived([...$connections.values()].filter(
     (connection) => connection.status === 'connected' && connection.inventory.state === 'starting',
   ).length);
-  const appUpdateAvailable = $derived(['reload-ready', 'deployment-required'].includes($appUpdates.state));
-  const relayUpdateAvailable = $derived(
-    [...$connections.values()].some((connection) => connection.update.state === 'available'),
-  );
-  const relayUpdateNeedsAttention = $derived(
-    [...$connections.values()].some((connection) => connection.update.state === 'blocked'
-      || (connection.status === 'connected' && !connection.capabilities.includes('self_update'))),
-  );
-  const updateAvailable = $derived(appUpdateAvailable || relayUpdateAvailable || relayUpdateNeedsAttention);
-  const settingsLabel = $derived(appUpdateAvailable
-    ? relayUpdateAvailable
-      ? 'Settings, phone app and relay updates available'
-      : relayUpdateNeedsAttention
-        ? 'Settings, phone app update available and relay update needs attention'
-        : 'Settings, phone app update available'
-    : relayUpdateAvailable
-      ? 'Settings, relay update available'
-      : relayUpdateNeedsAttention
-        ? 'Settings, relay update needs attention'
-        : 'Settings');
+  const settingsLabel = $derived(settingsUpdateLabel($connections, $appUpdateStatus.state));
+  const home = $derived($currentView.view === 'agents');
+  const agentPage = $derived($currentView.view === 'terminal' || $currentView.view === 'history');
+  const launchOffered = $derived([...$connections].some(([id, connection]) =>
+    connection.status === 'connected' && !readOnlyRelayIds.has(id) && connection.capabilities.includes('agent_launch'),
+  ));
+  const updateNotice = $derived(settingsLabel !== 'Settings');
+  const canFind = $derived(terminalView?.canFind() ?? false);
+  const nextBlocked = $derived($currentView.view === 'terminal' && activeAgent ? terminalView?.nextBlocked() : undefined);
+  const settingsInMore = $derived(!home && $currentView.view !== 'settings');
+  const moreLabel = $derived(`More${nextBlocked ? ': Next blocked' : ''}${settingsInMore && updateNotice ? `; ${settingsLabel}` : ''}`);
+  const historyModes = ['conversation', 'activity'] as const;
+  const historyTools = $derived($currentView.view === 'history' ? historyView?.getTools() : undefined);
   const headerTitle = $derived.by(() => {
     if ($currentView.view === 'settings') return 'Settings';
     if ($currentView.view === 'push' || $currentView.view === 'push_unavailable') return 'Notification';
@@ -179,39 +179,41 @@
     if ($currentView.view === 'terminal') return 'Terminal';
     return '🐑 herdr';
   });
-  const headerMeta = $derived(activeAgent ? terminalSecondaryLabel(activeAgent) : '');
+  const headerMeta = $derived(activeAgent
+    ? [historyTools && (historyTools.mode === 'activity' ? 'Full history' : 'Conversation'), terminalSecondaryLabel(activeAgent)].filter(Boolean).join(' · ')
+    : '');
   const headerIndicator = $derived.by(() => {
-    if (!activeAgent) return {
-      tone: inventoryUnavailable || inventoryLoading ? 'warning' : connected ? 'success' : connecting ? 'warning' : 'danger',
-      label: `${connected}/${$relays.length} relays connected${inventoryUnavailable ? `; ${inventoryUnavailable} agent inventory unavailable` : inventoryLoading ? `; ${inventoryLoading} agent inventory loading` : ''}`,
-    };
-    if (activeConnection?.status !== 'connected') return {
-      tone: 'warning' as const,
-      label: 'Relay reconnecting',
-    };
-    if (activeConnection.inventory.state !== 'ready') return {
-      tone: 'warning' as const,
-      label: activeConnection.inventory.state === 'error' ? 'Agent inventory unavailable' : 'Agent inventory loading',
-    };
-    const group = agentStatusGroup(activeAgent);
+    if (activeAgent) {
+      return activeRelayReady
+        ? agentStatusMarks[agentStatusGroup(activeAgent)]
+        : relayStatusMark(activeConnection);
+    }
     return {
-      tone: agentStatusTone(activeAgent),
-      label: `Agent ${group === 'ready'
-        ? 'idle'
-        : group === 'attention'
-          ? 'needs inspection'
-          : group === 'other'
-            ? activeAgent.status || 'unknown'
-            : group}`,
+      ...connectionMarks[inventoryUnavailable ? 'degraded' : inventoryLoading || connecting ? 'loading' : connected ? 'connected' : 'disconnected'],
+      label: `${connected}/${$relays.length} relays connected${inventoryUnavailable ? `; ${inventoryUnavailable} agent inventory unavailable` : inventoryLoading ? `; ${inventoryLoading} agent inventory loading` : connecting ? '; connecting' : ''}`,
     };
   });
 
   $effect(() => {
-    if ($securityState.locked) stopSpeech();
+    if (!$securityState.locked) return;
+    workspaceOpen = false;
+    stopSpeech();
+  });
+
+  $effect(() => {
+    void $currentView;
+    void activeTarget;
+    void $securityState.locked;
+    moreOpen = false;
+  });
+
+  $effect.pre(() => {
+    if (blockedChoice && !checkedBlocked(blockedChoice.target)) blockedChoice = undefined;
   });
 
   $effect(() => {
     const view = $currentView.view;
+    workspaceOpen = false;
     document.body.dataset.view = view;
     if (view === 'agents' && previousView && previousView !== 'agents') relayStore.requestAgents();
     previousView = view;
@@ -226,17 +228,7 @@
     return () => clearTimeout(timer);
   });
 
-  $effect(() => {
-    const blocked = $agents.filter((agent) => agentNeedsResponse(agent) || agentNeedsInspection(agent));
-    document.title = blocked.length ? `(${blocked.length}) 🐑 herdr` : '🐑 herdr';
-    if (blocked.length && navigator.setAppBadge) void navigator.setAppBadge(blocked.length).catch(() => {});
-    else if (navigator.clearAppBadge) void navigator.clearAppBadge().catch(() => {});
-    const attentionKey = (agent: Agent) => `${agent.pane_id}:${agent.event_id || ''}:${attentionKind(agent)}`;
-    const added = blocked.filter((agent) => !lastBlocked.has(attentionKey(agent)));
-    if (added.length && navigator.vibrate) navigator.vibrate([120, 80, 120]);
-    for (const agent of added) void notifyBlockedAgent(agent);
-    lastBlocked = new Set(blocked.map(attentionKey));
-  });
+  observeAgentAttention(() => $agents, () => $connections);
 
   let notificationFallback: ReturnType<typeof setTimeout> | null = null;
   let notificationFallbackKey = '';
@@ -249,15 +241,6 @@
     if ($currentView.view !== 'notification') { clearNotificationFallback(); return; }
     const target = $currentView.target;
     const agent = resolveNotificationTarget(target, $agents);
-    // Legacy notifications never carry an immutable backend-verifiable action
-    // reference. Open their current thread read-only; never execute the action.
-    if (target.action) {
-      if (!agent) return;
-      clearNotificationFallback();
-      relayStore.showToast('Open the app to review this request. No notification action was taken.');
-      replaceView({ view: 'terminal', paneId: agent.pane_id, target: targetRefForAgent(agent) || undefined });
-      return;
-    }
     // A plain open shows the stored excerpt card. Activity history streams in on
     // connect, so re-run reactively until it arrives; if it never does (older
     // relay with no stored excerpt), fall back to the live thread.
@@ -285,146 +268,24 @@
   });
 
   $effect(() => {
-    if ($currentView.view !== 'push' || $securityState.locked) return;
-    const { eventRef, deviceId } = $currentView;
-    const matchingRelays = $relays.filter((relay) =>
-      relayStore.deviceCredential(relay.id)?.deviceId === deviceId,
-    );
-    if (matchingRelays.length !== 1) {
-      replaceView({ view: 'push_unavailable' });
-      return;
-    }
-    const relayId = matchingRelays[0].id;
-    const connection = $connections.get(relayId);
-    if (connection?.status !== 'connected' || connection.inventory.state !== 'ready') {
-      if (!typedPushTimeouts.has(eventRef)) {
-        typedPushTimeouts.set(eventRef, setTimeout(() => {
-          typedPushTimeouts.delete(eventRef);
-          const current = get(currentView);
-          if (current.view === 'push' && current.eventRef === eventRef) {
-            replaceView({ view: 'push_unavailable' });
-          }
-        }, 15_000));
-      }
-      return;
-    }
-    const timeout = typedPushTimeouts.get(eventRef);
-    if (timeout) clearTimeout(timeout);
-    typedPushTimeouts.delete(eventRef);
-    if (!connection.capabilities.includes('typed_push')) {
-      replaceView({ view: 'push_unavailable' });
-      return;
-    }
-    if (typedPushOpens.has(eventRef)) return;
-    typedPushOpens.add(eventRef);
-    void resolveTypedPushOpen(eventRef, relayId)
-      .finally(() => typedPushOpens.delete(eventRef));
+    pushOpenRouter.route({
+      view: $currentView,
+      locked: $securityState.locked,
+      relays: $relays,
+      connections: $connections,
+    });
   });
-
 
   $effect(() => {
     void visibilityRevision;
-    const visible = document.visibilityState === 'visible' && document.hasFocus();
-    const target = $currentView.view === 'terminal' && activeAgent && !$securityState.locked
-      && activeAgent.server_session_id === 'primary'
-      && activeAgent.terminal_id
-      && Number.isSafeInteger(activeAgent.generation)
-      ? targetRefForAgent(activeAgent)
-      : null;
-    const relayId = visible && target && activeAgent
-      && $connections.get(activeAgent.relay_id)?.status === 'connected'
-      ? activeAgent.relay_id
-      : '';
-    const signature = relayId && target
-      ? `${relayId}:${target.pane_id}:${target.terminal_id}:${target.agent_session_id || ''}:${target.generation}`
-      : '';
-    if (signature === viewedTargetSignature) return;
-    if (viewedRelayId) {
-      relayStore.sendRaw(viewedRelayId, {
-        type: 'push_viewed_pane',
-        protocol: RELAY_PROTOCOL_VERSION,
-        visible: false,
-        unlocked: !$securityState.locked,
-      });
-    }
-    viewedRelayId = relayId;
-    viewedTargetSignature = signature;
-    if (relayId && target) {
-      relayStore.sendRaw(relayId, {
-        type: 'push_viewed_pane',
-        protocol: RELAY_PROTOCOL_VERSION,
-        visible: true,
-        unlocked: true,
-        target,
-      });
-    }
-  });
-  $effect(() => {
-    for (const [relayId, connection] of $connections) {
-      if (connection.status !== 'connected' || !connection.capabilities.includes('self_update')) continue;
-      const identity = `${relayId}:${connection.releaseVersion}:${connection.revision}:${APP_VERSION}`;
-      if (automaticUpdateChecks.has(identity)) continue;
-      automaticUpdateChecks.add(identity);
-      void relayStore.checkRelayUpdate(relayId).catch(() => {
-        automaticUpdateChecks.delete(identity);
-      });
-    }
-  });
-
-  function reloadIntoUpdate(version: string, target: PhoneAppTarget | null) {
-    void reloadUpdatedSameOriginApp(version, target).then((reloaded) => {
-      const held = reloadHeldMessage();
-      if (!reloaded && held) relayStore.showToast(held, true);
+    reportViewedPane({
+      view: $currentView,
+      agent: activeAgent,
+      locked: $securityState.locked,
+      connections: $connections,
     });
-  }
-
-  $effect(() => {
-    for (const [relayId, connection] of $connections) {
-      if (connection.status !== 'connected') continue;
-      const pending = pendingRelayUpdate(relayId);
-      if (!pending || connection.releaseVersion !== pending.version) continue;
-      const revision = connection.revision.replace(/-dirty$/, '');
-      if (!revision || !pending.revision.startsWith(revision)) continue;
-      clearPendingRelayUpdate(relayId);
-      relayStore.showToast(`${connection.relay.label} updated to v${pending.version}.`);
-      if (relayServesCurrentOrigin(connection.relay.url)) {
-        const target = $appUpdates.deployedVersion === pending.version
-          ? {
-            version: pending.version,
-            assets: $appUpdates.deployedAssets,
-            build: $appUpdates.deployedBuild || '',
-          }
-          : null;
-        reloadIntoUpdate(pending.version, target);
-      }
-    }
   });
-
-  $effect(() => {
-    for (const connection of $connections.values()) {
-      const deployment = connection.appDeploy;
-      if (
-        connection.status !== 'connected'
-        || deployment.state !== 'succeeded'
-        || deployment.origin !== location.origin
-        || !deployment.target_version
-      ) continue;
-      // A relay announces its last successful deployment forever; without this
-      // guard every store emission would restart the two-minute wait for a
-      // stale target the origin will never serve again.
-      const identity = `${deployment.target_version}:${deployment.target_revision}`;
-      if (awaitedDeployments.has(identity)) continue;
-      awaitedDeployments.add(identity);
-      const target = $appUpdates.deployedVersion === deployment.target_version
-        ? {
-          version: deployment.target_version,
-          assets: $appUpdates.deployedAssets,
-          build: $appUpdates.deployedBuild || '',
-        }
-        : null;
-      reloadIntoUpdate(deployment.target_version, target);
-    }
-  });
+  $effect(() => { observeRelayUpdates($connections); });
 
   onMount(() => {
     initializePreferences();
@@ -434,47 +295,51 @@
     const stopSecurity = initializeDeviceSecurity();
     const stopRouter = initializeRouter();
     const stopAgentRoute = followInitialAgentSession(agents);
-    const setupLinkNavigation = () => {
-      relayStore.importSetupLink(location, !$securityState.locked);
-    };
-    const serviceWorkerMessage = (event: MessageEvent) => {
-      if (event.data?.type === 'herdr_notification_click' && event.data.url) {
-        routeNotificationUrl(event.data.url);
-      }
-    };
     const visibilityChanged = () => { visibilityRevision += 1; };
-    document.addEventListener('visibilitychange', visibilityChanged);
-    window.addEventListener('focus', visibilityChanged);
-    window.addEventListener('blur', visibilityChanged);
-    window.addEventListener('hashchange', setupLinkNavigation);
-    navigator.serviceWorker?.addEventListener('message', serviceWorkerMessage);
+    const listeners = new AbortController();
+    const options = { signal: listeners.signal };
+    document.addEventListener('visibilitychange', visibilityChanged, options);
+    window.addEventListener('focus', visibilityChanged, options);
+    window.addEventListener('blur', visibilityChanged, options);
+    window.addEventListener('hashchange', () => { relayStore.importSetupLink(location, !$securityState.locked); }, options);
+    navigator.serviceWorker?.addEventListener('message', ({ data }) => {
+      if (data?.type === 'herdr_notification_click' && data.url) routeNotificationUrl(data.url);
+    }, options);
     return () => {
       stopAgentRoute();
       stopRouter();
       releaseSpeech();
       stopSecurity();
       stopUpdates();
-      window.removeEventListener('hashchange', setupLinkNavigation);
-      navigator.serviceWorker?.removeEventListener('message', serviceWorkerMessage);
-      document.removeEventListener('visibilitychange', visibilityChanged);
-      window.removeEventListener('focus', visibilityChanged);
-      window.removeEventListener('blur', visibilityChanged);
-      for (const timeout of typedPushTimeouts.values()) clearTimeout(timeout);
-      typedPushTimeouts.clear();
+      listeners.abort();
+      pushOpenRouter.stop();
       relayStore.destroy();
     };
   });
 
+  function openWorkspace(target: WorkspaceFileTarget | null = null) {
+    workspaceFileTarget = target;
+    workspaceOpen = true;
+  }
+
+  function activateFileLink(event: MouseEvent | KeyboardEvent) {
+    if (event instanceof KeyboardEvent && event.key !== 'Enter' && event.key !== ' ') return;
+    if (!activeAgent || !workspaceInspectionAvailable || workspaceOpen || $securityState.locked) return;
+    if (!(event.target instanceof Element)) return;
+    const link = event.target.closest<HTMLElement>('[data-file-path]');
+    if (!link?.dataset.filePath) return;
+    event.preventDefault();
+    openWorkspace({
+      path: link.dataset.filePath,
+      line: Number(link.dataset.fileLine) || undefined,
+      pane_id: activeAgent.pane_id,
+      cwd: activeAgent.cwd,
+    });
+  }
+
   function openAgent(agent: Agent) {
-    if (relayStore.deviceCredential(agent.relay_id)?.role !== 'reader') {
-      void relayStore.acknowledgePane(agent);
-    }
-    navigate(agentOpeningView(
-      agent,
-      get(connections).get(agent.relay_id),
-      get(defaultAgentView),
-      get(paneAgentViewOverrides),
-    ));
+    void relayStore.acknowledgePane(agent);
+    navigate(agentOpeningRoute(agent));
   }
 
   function makeInitialPageHandler(openingRoute: Extract<ViewState, { view: 'history' }>): (page: ConversationPage) => void {
@@ -488,9 +353,79 @@
     };
   }
 
-  function toggle(view: 'settings' | 'launch' | 'activity' | 'workspaces') {
-    if ($currentView.view === view) closeCurrentView();
-    else navigate({ view });
+  function checkedBlocked(target: FrontendTargetRef) {
+    if (!$securityState.locked && activeAgent && $currentView.view === 'terminal') return terminalView?.checkedBlocked(target);
+  }
+
+  function openMore() {
+    blockedChoice = nextBlocked;
+    moreOpen = true;
+  }
+
+  function keepMoreFocus(actions: HTMLElement) {
+    let focused = actions.querySelector(':focus');
+    const syncFocus = () => {
+      const active = document.activeElement;
+      if (moreOpen && focused && (active === focused || active === document.body)
+        && (!actions.contains(focused) || focused.matches(':disabled'))) {
+        actions.querySelector<HTMLButtonElement>('#more-search-agents')?.focus();
+      }
+      focused = actions.querySelector(':focus');
+    };
+
+    const listeners = new AbortController();
+    actions.addEventListener('focusin', syncFocus, { signal: listeners.signal });
+    actions.addEventListener('focusout', () => queueMicrotask(syncFocus), { signal: listeners.signal });
+    const observer = new MutationObserver(syncFocus);
+    observer.observe(actions, { subtree: true, childList: true, attributeFilter: ['disabled'] });
+    return () => {
+      observer.disconnect();
+      listeners.abort();
+    };
+  }
+
+  function focusMore() {
+    moreTrigger?.focus();
+  }
+
+  async function leaveMore(action = focusMore) {
+    moreOpen = false;
+    await tick();
+    action();
+  }
+
+  async function stopTurn() {
+    const agent = activeAgent;
+    const target = activeTarget;
+    if (!agent || !target || !stopTurnAvailable || stoppingTurns[target]) return;
+    stoppingTurns[target] = true;
+    void leaveMore();
+    try {
+      const result = await relayStore.sendToAgent(agent, { type: 'interrupt_turn' });
+      relayStore.showToast(stopTurnMessage(result.data?.outcome, agentDisplayName(agent.agent || '')));
+    } catch (error) {
+      relayStore.showToast((error as Error).message, true);
+    } finally {
+      delete stoppingTurns[target];
+    }
+  }
+
+  function openNext(target: FrontendTargetRef) {
+    void leaveMore(async () => {
+      const agent = checkedBlocked(target);
+      if (!agent) return focusMore();
+      replaceView({ view: 'terminal', paneId: agent.pane_id, target });
+      await tick();
+      headerHeading?.focus();
+    });
+  }
+
+  function openPage(view: 'settings' | 'launch' | 'activity' | 'workspaces') {
+    void leaveMore(async () => {
+      navigate({ view });
+      await tick();
+      headerHeading?.focus();
+    });
   }
 
   function terminalSecondaryLabel(agent: Agent): string {
@@ -518,74 +453,16 @@
     }
     return matches.length === 1 ? matches[0] : null;
   }
-
-  async function resolveTypedPushOpen(eventRef: string, relayId: string): Promise<void> {
-    try {
-      const result = await relayStore.sendCommand(relayId, { type: 'push_open_ref', event_ref: eventRef });
-      const target = parsePushOpenTarget(result.data?.target, relayId);
-      if (!target) throw new Error('Invalid notification target');
-      const findAgent = () => get(relayStore.agents).find(agent =>
-        agent.relay_id === relayId && targetRefMatchesAgent(target, agent),
-      );
-      let agent = findAgent();
-      const deadline = Date.now() + 5_000;
-      while (!agent && Date.now() < deadline) {
-        relayStore.requestAgents();
-        await new Promise(resolve => setTimeout(resolve, 100));
-        agent = findAgent();
-      }
-      const current = get(currentView);
-      if (current.view !== 'push' || current.eventRef !== eventRef) return;
-      if (!agent) {
-        replaceView({ view: 'push_unavailable' });
-        return;
-      }
-      replaceView({ view: 'terminal', paneId: agent.pane_id, target });
-    } catch {
-      const current = get(currentView);
-      if (current.view === 'push' && current.eventRef === eventRef) {
-        replaceView({ view: 'push_unavailable' });
-      }
-    }
-  }
-
-
-  async function notifyBlockedAgent(agent: Agent) {
-    if (!notificationsEnabled()) return;
-    if (document.visibilityState === 'visible' && document.hasFocus()) return;
-    const connection = $connections.get(agent.relay_id);
-    if (pushOptedIn() && connection && ['sent', 'subscribed'].includes(connection.pushStatus)) return;
-    const kind = attentionKind(agent);
-    const target = {
-      host: String(agent.host || hostLabel(agent)),
-      pane_id: agent.raw_pane_id,
-      notification_id: String(agent.event_id || `herdr-${hostLabel(agent)}-${agent.raw_pane_id}`),
-    };
-    const open = { ...target, action: '', index: null, total: null } as NotificationTarget;
-    const title = kind === 'approval'
-      ? `${displayName(agent)} blocked`
-      : kind === 'question'
-        ? `${displayName(agent)} needs answers`
-        : `${displayName(agent)} needs inspection`;
-    const fallback = kind === 'approval'
-      ? `${agent.agent || 'Agent'} needs approval`
-      : kind === 'question'
-        ? `${agent.agent || 'Agent'} needs an answer`
-        : `${agent.agent || 'Agent'} needs inspection`;
-    await showPageNotification(title, {
-      body: approvalPromptPreview(agent) || fallback,
-      tag: `herdr-${target.host}-${target.pane_id}`,
-      renotify: true,
-      icon: 'icons/icon-192.png',
-      badge: 'icons/notification-badge.png',
-      actions: [],
-      data: {
-        url: viewUrl({ view: 'notification', target: open }),
-        action_urls: {},
-      },
-    });
-  }
 </script>
+
+{#snippet unavailable(label: string, message: string)}
+  <main class="page terminal-loading" aria-label={label}>
+    <p role="alert">{message}</p>
+    <Button onclick={() => replaceView({ view: 'agents' })}>Back to agents</Button>
+  </main>
+{/snippet}
+
+<svelte:document onclick={activateFileLink} onkeydown={activateFileLink} />
 
 <div class="app-shell">
   <header
@@ -601,35 +478,14 @@
         </svg>
       </Button>
     {/if}
-    <span
-      class={`status-dot status-${headerIndicator.tone}`}
-      role="img"
-      aria-label={headerIndicator.label}
-    ></span>
+    <StatusMark {...headerIndicator} />
     <div class="header-title">
-      <h1>{headerTitle}</h1>
+      <h1 tabindex="-1" bind:this={headerHeading}>{headerTitle}</h1>
       {#if headerMeta}<span>{headerMeta}</span>{/if}
     </div>
     {#if $currentView.view === 'agents'}<span class="agent-count">{connected}/{$relays.length} relays{#if $agents.length} · {$agents.length}{/if}</span>{/if}
     <nav aria-label="Application">
-      <Button class="global-jump-button" variant="ghost" size="icon" aria-label="Search all agents" title="Search all agents" onclick={() => { jumpOpen = true; }}>
-        <svg class="header-symbol" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false">
-          <circle cx="11" cy="11" r="6"></circle><path d="m16 16 4 4"></path>
-        </svg>
-      </Button>
       {#if $currentView.view === 'terminal'}
-        <Button
-          variant="ghost"
-          size="icon"
-          aria-label="Find in terminal"
-          title="Find in terminal"
-          disabled={!activeAgent}
-          onclick={() => terminalView?.openFind()}
-        >
-          <svg class="header-symbol" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true" focusable="false">
-            <circle cx="11" cy="11" r="6"></circle><path d="m16 16 4 4"></path>
-          </svg>
-        </Button>
         <Button
           variant="ghost"
           size="icon"
@@ -643,19 +499,6 @@
             <path d="M4 5.5v15M8 7h8M8 11h6"></path>
           </svg>
         </Button>
-        <Button
-          variant="ghost"
-          size="icon"
-          aria-label="Inspect workspace"
-          disabled={!workspaceInspectionAvailable}
-          title={workspaceInspectionAvailable ? 'Inspect workspace files and Git changes' : 'Workspace inspection is unavailable'}
-          onclick={() => { workspaceOpen = true; }}
-        >
-          <svg class="header-symbol" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
-            <path d="M3 5.5h7l2 2h9v11H3z"></path>
-          </svg>
-        </Button>
-        <Button variant="ghost" size="icon" aria-label="Manage agent" disabled={!activeAgent} onclick={() => { manageOpen = true; }}>•••</Button>
       {:else if $currentView.view === 'history'}
         <Button
           variant="ghost"
@@ -670,42 +513,35 @@
             <path d="m7 9 3 3-3 3M12 15h5"></path>
           </svg>
         </Button>
+      {/if}
+      {#if agentPage}
         <Button
           variant="ghost"
           size="icon"
           aria-label="Inspect workspace"
           disabled={!workspaceInspectionAvailable}
           title={workspaceInspectionAvailable ? 'Inspect workspace files and Git changes' : 'Workspace inspection is unavailable'}
-          onclick={() => { workspaceOpen = true; }}
+          onclick={() => openWorkspace()}
         >
           <svg class="header-symbol" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
             <path d="M3 5.5h7l2 2h9v11H3z"></path>
           </svg>
         </Button>
-        <Button variant="ghost" size="icon" aria-label="Manage agent" disabled={!activeAgent} onclick={() => { manageOpen = true; }}>•••</Button>
-      {:else}
-        <Button variant="ghost" size="icon" aria-label="Manage workspaces" title="Manage workspaces" onclick={() => toggle('workspaces')}>
-          <svg class="header-symbol" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
-            <path d="M3 5.5h7l2 2h9v11H3z"></path>
-            <path d="M8 13h8M12 9v8"></path>
-          </svg>
-        </Button>
-        <Button variant="ghost" size="icon" aria-label="Start agent" onclick={() => toggle('launch')}>＋</Button>
-        <Button variant="ghost" size="icon" aria-label="Activity history" onclick={() => toggle('activity')}>
-          <svg class="header-symbol" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" focusable="false">
-            <circle cx="12" cy="12" r="9"></circle>
-            <path d="M12 7v5l3 2"></path>
-          </svg>
-        </Button>
+      {:else if home}
+        {#if launchOffered}
+          <Button variant="ghost" size="icon" aria-label="Start agent" onclick={() => openPage('launch')}>＋</Button>
+        {/if}
+        <span class="nav-button-shell">
+          <Button variant="ghost" size="icon" aria-label={settingsLabel} onclick={() => openPage('settings')}>⚙</Button>
+          {#if updateNotice}<span class="nav-update-badge" aria-hidden="true"></span>{/if}
+        </span>
       {/if}
       <span class="nav-button-shell">
-        <Button
-          variant="ghost"
-          size="icon"
-          aria-label={settingsLabel}
-          onclick={() => toggle('settings')}
-        >⚙</Button>
-        {#if updateAvailable}<span class="nav-update-badge" aria-hidden="true"></span>{/if}
+        <button class="button button-ghost more-trigger" type="button" bind:this={moreTrigger}
+          aria-haspopup="dialog" aria-expanded={moreOpen} aria-label={moreLabel} onclick={openMore}>
+          More{#if nextBlocked}<small>Next blocked</small>{/if}
+        </button>
+        {#if settingsInMore && updateNotice}<span class="nav-update-badge" aria-hidden="true"></span>{/if}
       </span>
     </nav>
   </header>
@@ -728,7 +564,13 @@
       <main class="page"><p role="alert">{error instanceof AppReloadHeld ? error.message : 'The launch form could not be loaded. Reload the app to try again.'}</p></main>
     {/await}
   {:else if $currentView.view === 'activity'}
-    <ActivityView />
+    {#await importOrReload(() => import('$components/ActivityView.svelte'), () => get(currentView).view === 'activity')}
+      <main class="page"><p role="status">Loading activity…</p></main>
+    {:then { default: ActivityView }}
+      <ActivityView />
+    {:catch error}
+      <main class="page"><p role="alert">{error instanceof AppReloadHeld ? error.message : 'Activity could not be loaded. Reload the app to try again.'}</p></main>
+    {/await}
   {:else if $currentView.view === 'activity_detail'}
     <ActivityDetail key={$currentView.key} />
   {:else if $currentView.view === 'history' && activeAgent}
@@ -737,10 +579,13 @@
       {#if conversationHistoryComponent}
         {@const HistoryComponent = conversationHistoryComponent}
         <HistoryComponent
+          bind:this={historyView}
+          onSearchClose={focusMore}
           agent={activeAgent}
           readOnly={activeReadOnly}
           frame={$frames.get(activeAgent.pane_id)}
           responding={$responding}
+          {loadSyntax}
           onInitialPage={openingRoute.fallbackToTerminalOnInitialUnavailable
             ? makeInitialPageHandler(openingRoute)
             : undefined}
@@ -756,15 +601,9 @@
       {/if}
     {/key}
   {:else if $currentView.view === 'history'}
-    <main class="page terminal-loading" aria-label="Conversation history unavailable">
-      <p role="alert">This agent is not available.</p>
-      <Button onclick={() => replaceView({ view: 'agents' })}>Back to agents</Button>
-    </main>
-  {:else if $currentView.view === 'terminal' && activeAgent && activeConnection?.status === 'connected' && activeConnection.inventory.state !== 'ready'}
-    <main class="page terminal-loading" aria-label="Agent inventory unavailable">
-      <p role="alert">{activeConnection.inventory.message || 'This computer’s Herdr agent inventory is not ready.'}</p>
-      <Button onclick={() => replaceView({ view: 'agents' })}>Back to agents</Button>
-    </main>
+    {@render unavailable('Conversation history unavailable', 'This agent is not available.')}
+  {:else if $currentView.view === 'terminal' && activeAgent && activeConnection?.status === 'connected' && !activeRelayReady}
+    {@render unavailable('Agent inventory unavailable', activeConnection.inventory.message || `This computer’s ${productName(activeConnection.herdrStatus)} agent inventory is not ready.`)}
   {:else if $currentView.view === 'terminal' && activeAgent}
     {#key activeAgent.pane_id}
       <div class="terminal-layout">
@@ -773,19 +612,15 @@
       </div>
     {/key}
   {:else if $currentView.view === 'terminal'}
-    <main class="page terminal-loading" aria-label={terminalUnavailable ? 'Agent unavailable' : 'Opening agent'}>
-      {#if terminalUnavailable}
-        <p role="alert">This agent is not available yet.</p>
-        <Button onclick={() => replaceView({ view: 'agents' })}>Back to agents</Button>
-      {:else}
+    {#if terminalUnavailable}
+      {@render unavailable('Agent unavailable', 'This agent is not available yet.')}
+    {:else}
+      <main class="page terminal-loading" aria-label="Opening agent">
         <p role="status">Opening agent…</p>
-      {/if}
-    </main>
+      </main>
+    {/if}
   {:else if $currentView.view === 'push_unavailable'}
-    <main class="page terminal-loading" aria-label="Notification unavailable">
-      <p role="alert">This notification is stale, ambiguous, or no longer available. No action was taken.</p>
-      <Button onclick={() => replaceView({ view: 'agents' })}>Back to agents</Button>
-    </main>
+    {@render unavailable('Notification unavailable', 'This notification is stale, ambiguous, or no longer available. No action was taken.')}
   {:else if $currentView.view === 'push'}
     <main class="page terminal-loading" aria-label="Opening notification">
       <p role="status">Unlocking and validating the exact notification target…</p>
@@ -795,9 +630,44 @@
   {/if}
 </div>
 
+<AppDialog id="app-more" title="More" hideTitle bind:open={moreOpen} onDismiss={focusMore}>
+  <div class="chrome-actions" {@attach keepMoreFocus}>
+    {#if blockedChoice}
+      {@const { agent, target } = blockedChoice}
+      <Button variant="secondary" onclick={() => openNext(target)}>Next blocked: {homeAgentLabel(agent)} on {hostLabel(agent)}</Button>
+    {/if}
+    {#if $currentView.view === 'terminal'}
+      <Button variant="secondary" disabled={!canFind} onclick={() => leaveMore(() => terminalView?.openFind())}>Find in terminal</Button>
+    {:else if historyTools}
+      <div class="conversation-mode" role="group" aria-label="Conversation display">
+        {#each historyModes as mode (mode)}
+          <Button variant="secondary" aria-pressed={historyTools.mode === mode} onclick={() => leaveMore(() => { historyView?.setMode(mode); focusMore(); })}>
+            {mode === 'activity' ? 'Full history' : 'Conversation'}
+          </Button>
+        {/each}
+      </div>
+      {#if historyTools.canSearch}
+        <Button variant="secondary" onclick={() => leaveMore(() => historyView?.openSearch())}>Search loaded conversation</Button>
+      {/if}
+    {/if}
+    <Button id="more-search-agents" variant="secondary" onclick={() => leaveMore(() => { focusMore(); jumpOpen = true; })}>Search all agents</Button>
+    {#if agentPage}
+      {#if stopTurnAvailable}
+        <Button variant="secondary" disabled={activeTarget ? stoppingTurns[activeTarget] : false} onclick={stopTurn}>Stop turn</Button>
+      {/if}
+      <Button variant="secondary" disabled={!activeAgent} onclick={() => leaveMore(() => { focusMore(); manageOpen = true; })}>Manage agent</Button>
+    {:else}
+      {#if $currentView.view !== 'workspaces'}<Button variant="secondary" onclick={() => openPage('workspaces')}>Manage workspaces</Button>{/if}
+      {#if !home && $currentView.view !== 'launch' && launchOffered}<Button variant="secondary" onclick={() => openPage('launch')}>Start agent</Button>{/if}
+      {#if $currentView.view !== 'activity'}<Button variant="secondary" onclick={() => openPage('activity')}>Activity history</Button>{/if}
+    {/if}
+    {#if settingsInMore}<Button variant="secondary" onclick={() => openPage('settings')}>{settingsLabel}</Button>{/if}
+    <Button variant="ghost" onclick={() => leaveMore()}>Close</Button>
+  </div>
+</AppDialog>
 <UpdateProgressDialog {readOnlyRelayIds} />
 <ManageDialog bind:open={manageOpen} agent={activeAgent} readOnly={activeReadOnly} />
 <GlobalJump bind:open={jumpOpen} agents={$agents} onselect={openAgent} />
-<WorkspaceInspector bind:open={workspaceOpen} agent={activeAgent} />
+<WorkspaceInspector bind:open={workspaceOpen} agent={activeAgent} fileTarget={workspaceFileTarget} readOnly={activeReadOnly} {loadSyntax} />
 <LockScreen />
 <Toast />

@@ -68,10 +68,10 @@ func (b *Browser) readKimiPage(ctx context.Context, request BrowseRequest) (Brow
 		var err error
 		cursor, err = decodeBrowseCursor(b.key, request.Cursor, request.Scope)
 		if err != nil || cursor.Mode != "native" || cursor.NativeBefore == "" {
-			return browseFailure(true, "invalid_cursor", "This Kimi history cursor is invalid.", browseErrorFor("invalid_cursor", "Start again from the latest messages.", false)), nil
+			return browseFailure("invalid_cursor", "This Kimi history cursor is invalid.", browseErrorFor("invalid_cursor", "Start again from the latest messages.", false)), nil
 		}
 		if cursor.Revision != revision {
-			return browseFailure(true, "source_changed", "Kimi history changed. Start again from the latest messages.", browseErrorFor("source_changed", "Kimi history changed.", false)), nil
+			return browseFailure("source_changed", "Kimi history changed. Start again from the latest messages.", browseErrorFor("source_changed", "Kimi history changed.", false)), nil
 		}
 	}
 	end := len(projection.entries)
@@ -89,20 +89,19 @@ func (b *Browser) readKimiPage(ctx context.Context, request BrowseRequest) (Brow
 	}
 	start := max(0, end-request.Limit)
 	entries, work, code := projection.materialize(ctx, start, end)
-	if b.kimiMaterializationObserver != nil {
-		b.kimiMaterializationObserver(work)
-	}
+	b.observe(browserObservation{kind: "kimi_materialization", work: work})
 	if code != "" {
 		return browseUnavailable(code, kimiReason(code)), nil
 	}
-	page := b.nativePage(request.Scope, entries, start > 0, false, len(projection.entries), "", revision, cursor)
-	page.Diagnostics.ContinuationIncomplete = projection.metadata.diagnostics.ContinuationIncomplete
-	page.Diagnostics.ContinuationReason = projection.metadata.diagnostics.ContinuationReason
-	page.Capabilities = &SourceCapabilities{Source: "recorded_history", ActiveBranch: true}
+	diagnostics := BrowseDiagnostics{
+		ContinuationIncomplete: projection.metadata.diagnostics.ContinuationIncomplete,
+		ContinuationReason:     projection.metadata.diagnostics.ContinuationReason,
+	}
+	page := b.nativePage(request, entries, start > 0, false, diagnostics, len(projection.entries), "", revision, cursor)
 	if !b.reader.KimiSelectionCurrent(request.Scope) {
 		return browseUnavailable("source_changed", "Kimi session changed. Start again from the latest messages."), nil
 	}
-	return b.enforcePageBudget(page), nil
+	return page, nil
 }
 
 func (r *Reader) kimiChangeToken(ctx context.Context, scope BrowseScope) (string, error) {

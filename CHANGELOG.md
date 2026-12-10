@@ -14,6 +14,275 @@ project follows [Semantic Versioning](https://semver.org/).
   last 4 KiB change, is read again from the start. A line longer than 1 MiB no
   longer ends the title search.
 
+## [0.29.3] - 2026-12-10
+
+### Changed
+
+- The relay no longer writes prompts, agent replies, questions or approval
+  commands to its activity file on disk, so private sessions such as
+  encrypted Pi transcripts don't leave a plaintext copy. Activity still shows
+  them while the relay runs. After a relay restart, a finished turn shows its
+  reply only if the relay can read the agent's own transcript. Prompts and
+  replies saved by earlier releases are removed from the file on the next
+  start; use **Activity → Delete all** to also remove the question and
+  approval text they saved.
+
+### Fixed
+
+- Reader devices can no longer open workspace files or Git diffs. When an agent
+  worked in your home folder, a reader could read the relay's paired-device
+  secrets and sign in as a controller. Readers still see file names and Git
+  status. If you paired a reader you don't fully trust, use **Reset All
+  Devices** on a controller and pair your phones again.
+
+## [0.29.2] - 2026-12-07
+
+### Fixed
+
+- `herdr plugin install` no longer fails and rolls back when Herdr isn't
+  running. It now checks that the relay restarted on the new release, and the
+  relay connects once Herdr starts. Its rollback no longer reports a failure
+  for the same reason.
+- `herdr plugin install` also restarts installed core and Rex relays, which
+  kept running the previous release, as updating from the phone already did.
+
+## [0.29.1] - 2026-12-07
+
+### Fixed
+
+- Conversation no longer shows only your prompts, without Claude Code or Qoder
+  replies, when the agent's folder path contains an emoji.
+
+## [0.29.0] - 2026-12-06
+
+### Added
+
+- Pair a Rex relay over Tailscale or Cloudflare to see agent status, read
+  terminal screens and scrollback, answer prompts, read Conversation, and resize
+  terminals to the phone with Resize Session. See the [Rex guide](docs/rex.md).
+- On Rex, create, rename, reorder and close workspaces and tabs, start, stop and
+  clear agents, send passwords, and use Pi's runtime slash commands from the
+  phone, as on the Herdr TUI. Git worktrees stay TUI-only.
+- Update installed herdr-core and Rex relays from the phone, after a one-time
+  manual upgrade to this release. The update restarts every active installed
+  relay service and rolls back if the relay you updated from does not come back.
+- On herdr-core, viewing a result in herdr-app clears **New result** on paired
+  phones.
+- On herdr-core, controllers can stop the current turn from **More → Stop turn**
+  and see what happened.
+- On herdr-core, the phone warns when a sent prompt didn't start the agent
+  working.
+
+### Changed
+
+- Set up all detected Herdr TUI, core and Rex relays together over a stable
+  Cloudflare tunnel or Tailscale, with a separate QR for each.
+- Core and Rex setup install the agent hooks that Conversation needs, when the
+  shared release is installed. `agent-hooks status` warns when a hook points to
+  a different or missing relay binary.
+- `install.sh` refuses downgrades unless you set `ALLOW_DOWNGRADE=1`.
+
+### Fixed
+
+- On the Herdr TUI, Resize Session no longer makes a pane wider or taller
+  than its own size, which wrapped every line on tablets, desktop browsers
+  and landscape phones, and on the computer too.
+- Updating a Herdr TUI relay from the phone also restarts installed core and
+  Rex relays, which kept running the previous release.
+- Stopping or clearing an agent no longer reports "outcome unknown" when the
+  terminal closes before the stop returns.
+- A prompt given when starting an agent is typed even when the agent's session
+  is discovered just after it becomes ready.
+- Claude Code approvals that show the command between dashed lines, as in
+  Claude Code 2.1.335, now show that command on the phone instead of a dashed
+  line.
+- Answering a Claude Code approval from the phone no longer fails with
+  "Approval choices are no longer available" while Claude blinks the dot on
+  the tool line above the dialog.
+
+## [0.28.0] - 2026-11-30
+
+### Added
+
+- Home shows how long each agent has been waiting or working, and how long ago
+  a new result arrived. A relay must run 0.28.0 or later for its agents to show
+  these times.
+- Choose, reorder and remove terminal keys in **Manage agent → Edit key row**,
+  including one-tap Ctrl+C and other Ctrl+letter keys, Shift+Tab and single
+  arrow keys. The choice applies to every terminal on that device.
+- While Claude Code, Codex, Pi, Oh My Pi or OpenCode is working, the prompt
+  field shows **Adds to task**: these agents add a prompt sent mid-task to the
+  task they are running instead of keeping it for later.
+- Search Settings by label without leaving the page.
+
+### Changed
+
+- Home rows show the pane name, a status word (Needs input, Working, New
+  result, Idle) and a status shape, so states can be told apart without colour.
+  Workspace cards count new results. Search by the pane name to see its path.
+- Agent pages keep Back, the Terminal/Conversation switch and workspace
+  inspection in the header; other actions move to **More**. When another agent
+  needs input, More says **Next blocked** instead of adding a row below
+  Terminal, which leaves more room for output. Photos and files share one
+  **Attach** button.
+- Agent replies sit directly on the page, and code in conversations, workspace
+  files and diffs is coloured for JavaScript, TypeScript, Go, Python, JSON and
+  Bash. Copied text is unchanged.
+- The `/` suggestions list the commands you used recently for that kind of
+  agent first.
+
+### Fixed
+
+- Conversation and Full history show answers from OpenCode 2.4 and later.
+  Before, only your prompts appeared (#264).
+- Opening Conversation or Terminal on a read-only device no longer clears a new
+  result for other devices. Controllers still clear it by opening the agent.
+- Agent rows, the side rail, agent search and Activity no longer show Pi
+  session file paths as labels.
+
+## [0.27.0] - 2026-11-23
+
+### Added
+
+- Use Home, End, Page Up and Page Down from the phone's Arrow keys menu to
+  move through terminal output. Update the relay to see the new keys.
+- Pin supported live questions and approvals even when Herdr reports the agent
+  as idle, so the phone can show the choices instead of announcing a completion
+  while the agent still needs an answer.
+- Review recorded file edits on your phone in Full history. Supported tool cards
+  show the requested additions and removals alongside the tool's result.
+- Scan a computer’s setup QR code from inside the app to pair without going
+  through Safari on iPhone and iPad (#54).
+- Tap printed workspace file paths in Conversation or Terminal to open a
+  read-only preview at the referenced line. No relay update is needed.
+
+### Changed
+
+- An approval or question alert can reach a previously unreachable phone for
+  up to 24 hours, depending on the push provider. An answered or replaced
+  request can be withdrawn before the phone reconnects. With an updated app
+  and relay, the newer alert for an agent also replaces one already on screen.
+- Tap an approval or question notification for up to 48 hours, as long as the
+  original request is still current. The tap opens the agent without approving
+  or replying.
+- Tapping a terminal key briefly flashes it instead of showing a status line
+  that pushed the terminal up and back down. Armed modifiers stay highlighted,
+  screen readers still announce each key, and a failed send still shows a
+  notification.
+
+### Fixed
+
+- When the Herdr TUI is stopped, the phone now tells you to start it with
+  `herdr` instead of showing a generic inventory error.
+
+## [0.26.1] - 2026-11-19
+
+### Added
+
+- Try the phone app in your browser with sample computers and scripted agent
+  replies, without installing or pairing a relay.
+
+## [0.26.0] - 2026-11-18
+
+### Changed
+
+- The relay now starts even if old push keys or subscriptions cannot be parsed.
+  If push notifications stop after updating, turning Push Notifications off and
+  on in Settings restores them.
+- Interface sizes saved before 0.10.0 and never changed now reset to the
+  default. Sizes saved by newer app builds are unchanged.
+- Relay status and `/healthz` now report `gateway.stun.mapped` as a single address
+  string instead of an array, or an empty string before discovery succeeds.
+- Relay rows in Settings now use the same wording as the update screen while an
+  update is scheduled, verifying or installing.
+- A hand-edited `relay.env` value that refers to another variable with `$` is
+  now rejected by the update and event-hook paths, with an error naming the
+  key. Literal plain, single-quoted and double-quoted values work as before.
+
+### Fixed
+
+- When loading conversation history stops after its two-minute limit, the status
+  line now always shows why, instead of sometimes staying on "Loading
+  conversation context…" or showing nothing.
+- The README in a generated gateway bundle now names the current setup menu path
+  to an already running gateway.
+- Cloudflare setup links, status, and hostname changes now read quoted tunnel
+  hostnames and trailing comments correctly. Hostname changes also accept pasted
+  HTTPS or WebSocket URLs and reject invalid domain labels before routing.
+- Empty conversations now show their explanation once instead of repeating it
+  above the message list.
+- Failed commands now keep the correct action name in results and activity,
+  including prompts rejected because their agent session changed.
+- Release bundles now include `relay/rotate-token.sh`, so the documented
+  key-rotation command works from an installed release.
+- Self-hosted gateways deployed with the generated Compose bundle now honor
+  `HERDR_GATEWAY_MAX_RELAYS` and `HERDR_GATEWAY_MAX_CLIENTS` from `.env`, so
+  operators can change the gateway-wide connection limits.
+- Clearing activity history no longer leaves the relay stuck when the clear
+  fails; the phone now gets the failure result.
+- Stable setup and hostname changes no longer leave a temporary folder behind
+  each time they finish.
+
+### Removed
+
+- `HERDR_SQLITE_BACKEND` and the external `sqlite3` backend. Conversation history
+  always uses the SQLite driver built into the relay; no `sqlite3` command is needed.
+- Support for upgrading installs older than 0.20.0. Uninstall them before
+  installing this version, then pair every phone again.
+
+## [0.25.1] - 2026-11-10
+
+### Fixed
+
+- Claude Code questions can be answered from the phone in a named session, or
+  while the task list is showing. The name in the input rule and the task panel
+  under it hid the question, so the agent showed as blocked with nothing to
+  answer (#155).
+- omp asks render as tappable cards again when the TUI status bar or extension
+  output sits below the dialog (#153).
+- Reading older history of a long, active conversation no longer fails with a
+  storage-limit error after repeated reads; the relay now frees space held by
+  older, unused copies. (#157)
+
+## [0.25.0] - 2026-11-05
+
+### Added
+
+- Read native Grok conversations, including tool results and turns from before
+  compaction. Session titles use the generated title, then the session summary;
+  rewinds remove discarded turns and mark older history cursors as changed.
+- Run a second relay for herdr-core beside the TUI relay, so agents in herdr-app
+  appear as a separate computer on your phone; install a background service and
+  pair it with Tailscale or Cloudflare, or let the setup menu set up and pair
+  the TUI relay, the core relay, or both. Read screens and scrollback, send
+  prompts and keys, type single-line text without Enter, answer questions, enter
+  secrets at hidden prompts, start, clear, restart and stop agents, rename and
+  reorder tabs, rename and reorder workspaces, and use Pi commands and activity,
+  plus the Conversation view (history and live) for Pi, Claude Code, Codex,
+  Cursor, Omp, OpenCode, Hermes, Qoder, agy (Antigravity), Grok and Kimi.
+  Install hooks for Claude Code, Codex, Cursor, Omp, OpenCode, Qoder and agy;
+  Hermes, Grok and Kimi need no hook.
+  Resize Session fits the shared core terminal to your phone; resizing the
+  desktop window takes the size back. Creating and closing workspaces, and
+  worktrees, colour and phone-driven updates are not available on core yet.
+
+### Changed
+
+- Clear Agent now also works for agents you started on the computer, not only
+  those started from the phone. The new agent runs with the relay's launch
+  command for that agent, so options from the original command line are not
+  kept.
+
+### Fixed
+
+- Clear Agent now opens the replacement agent instead of showing an error when
+  the old agent disappears before clearing finishes.
+- Conversation for Qoder now finds sessions in folders whose path contains a dot
+  or other punctuation, such as a home folder named `first.last`.
+- Idle agents no longer look finished on the phone. The idle ring let a light
+  logo, such as Claude Code's or Codex's, show through its centre, so it looked
+  like the filled dot of an unread result.
+
 ## [0.24.0] - 2026-11-02
 
 ### Added
@@ -1987,7 +2256,17 @@ Version 0.22.5 was withdrawn; this release skips its version and asset generatio
 - Release pane-size leases when their WebSocket owner disappears, preventing a
   laptop terminal from remaining narrowed.
 
-[Unreleased]: https://github.com/0cv/herdr-mobile-relay/compare/v0.24.0...HEAD
+[Unreleased]: https://github.com/0cv/herdr-mobile-relay/compare/v0.29.3...HEAD
+[0.29.3]: https://github.com/0cv/herdr-mobile-relay/compare/v0.29.2...v0.29.3
+[0.29.2]: https://github.com/0cv/herdr-mobile-relay/compare/v0.29.1...v0.29.2
+[0.29.1]: https://github.com/0cv/herdr-mobile-relay/compare/v0.29.0...v0.29.1
+[0.29.0]: https://github.com/0cv/herdr-mobile-relay/compare/v0.28.0...v0.29.0
+[0.28.0]: https://github.com/0cv/herdr-mobile-relay/compare/v0.27.0...v0.28.0
+[0.27.0]: https://github.com/0cv/herdr-mobile-relay/compare/v0.26.1...v0.27.0
+[0.26.1]: https://github.com/0cv/herdr-mobile-relay/compare/v0.26.0...v0.26.1
+[0.26.0]: https://github.com/0cv/herdr-mobile-relay/compare/v0.25.1...v0.26.0
+[0.25.1]: https://github.com/0cv/herdr-mobile-relay/compare/v0.25.0...v0.25.1
+[0.25.0]: https://github.com/0cv/herdr-mobile-relay/compare/v0.24.0...v0.25.0
 [0.24.0]: https://github.com/0cv/herdr-mobile-relay/compare/v0.23.5...v0.24.0
 [0.23.5]: https://github.com/0cv/herdr-mobile-relay/compare/v0.23.4...v0.23.5
 [0.23.4]: https://github.com/0cv/herdr-mobile-relay/compare/v0.23.3...v0.23.4

@@ -12,10 +12,10 @@ if [ "${HERDR_TAILSCALE_FULL_UNINSTALL:-}" != 1 ]; then
     refuse_if_tailscale_selected "${HERDR_RELAY_ENV:-${SERVICE_ENV:-$(relay_env_file "$SCRIPT_DIR")}}" || exit 1
 fi
 
-LABELS=("com.herdr-mobile-relay.service" "com.herdr-remote.service")
+LABELS=("$RELAY_LAUNCHD_LABEL")
 
 for label in "${LABELS[@]}"; do
-    plist="$HOME/Library/LaunchAgents/$label.plist"
+    plist="$(relay_service_file)"
     launchctl bootout "gui/$UID" "$plist" >/dev/null 2>&1 || true
     rm -f "$plist"
 done

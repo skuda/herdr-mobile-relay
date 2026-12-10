@@ -15,13 +15,14 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/0cv/herdr-mobile-relay/internal/atomicfile"
 	"github.com/0cv/herdr-mobile-relay/internal/processgroup"
 	relayrelease "github.com/0cv/herdr-mobile-relay/internal/release"
 	"github.com/0cv/herdr-mobile-relay/internal/setuphelper"
+	"github.com/0cv/herdr-mobile-relay/internal/workerjob"
 )
 
 const (
-	updateStartupGrace  = 30 * time.Second
 	updateWorkerTimeout = 15 * time.Minute
 	updateRepository    = "0cv/herdr-mobile-relay"
 )
@@ -30,6 +31,7 @@ var ErrConcurrent = errors.New("another update is already running")
 
 type Job struct {
 	ReleaseRoot       string `json:"release_root"`
+	NativeBackend     string `json:"native_backend,omitempty"`
 	HerdrBin          string `json:"herdr_bin"`
 	TargetVersion     string `json:"target_version"`
 	TargetRevision    string `json:"target_revision"`
@@ -49,12 +51,9 @@ type State struct {
 	UpstreamRevision  string `json:"upstream_revision,omitempty"`
 	TargetVersion     string `json:"target_version,omitempty"`
 	TargetRevision    string `json:"target_revision,omitempty"`
-	Target            string `json:"target,omitempty"`
 	CheckedAt         int64  `json:"checked_at,omitempty"`
 	StartedAt         string `json:"started_at,omitempty"`
 	FinishedAt        string `json:"finished_at,omitempty"`
-	Mode              string `json:"mode,omitempty"`
-	Eligible          bool   `json:"eligible"`
 	CanInstall        bool   `json:"can_install"`
 	Reason            string `json:"reason,omitempty"`
 	Error             string `json:"error,omitempty"`
@@ -79,7 +78,7 @@ func Run(ctx context.Context, jobPath string) error {
 }
 
 func (w Worker) Run(ctx context.Context, jobPath string) error {
-	job, err := loadJob(jobPath)
+	job, err := workerjob.Load[Job](jobPath, "update")
 	if err != nil {
 		return err
 	}
@@ -89,10 +88,7 @@ func (w Worker) Run(ctx context.Context, jobPath string) error {
 		State:          "scheduled",
 		TargetVersion:  job.TargetVersion,
 		TargetRevision: job.TargetRevision,
-		Target:         relayrelease.CurrentTarget(),
 		StartedAt:      started,
-		Mode:           "plugin",
-		Eligible:       true,
 	}
 	failStartup := func(startupErr error) error {
 		if job.StatePath == "" || !filepath.IsAbs(job.StatePath) {
@@ -106,7 +102,7 @@ func (w Worker) Run(ctx context.Context, jobPath string) error {
 	if err := os.MkdirAll(job.ReleaseRoot, 0o700); err != nil {
 		return failStartup(err)
 	}
-	lock, err := acquireLock(filepath.Join(job.ReleaseRoot, "update.lock"))
+	lock, err := workerjob.Lock(filepath.Join(job.ReleaseRoot, "update.lock"), ErrConcurrent)
 	if err != nil {
 		if errors.Is(err, ErrConcurrent) {
 			return err
@@ -149,12 +145,14 @@ func (w Worker) Run(ctx context.Context, jobPath string) error {
 	if err := writeState(job.StatePath, state); err != nil {
 		return fmt.Errorf("write installing state: %w", err)
 	}
-	install := w.Install
-	if install == nil {
-		install = installPlugin
-	}
-	if err := install(ctx, job); err != nil {
-		return fail(job.StatePath, state, err)
+	if job.NativeBackend == "" {
+		install := w.Install
+		if install == nil {
+			install = installPlugin
+		}
+		if err := install(ctx, job); err != nil {
+			return fail(job.StatePath, state, err)
+		}
 	}
 
 	state.State = "restarting"
@@ -165,9 +163,13 @@ func (w Worker) Run(ctx context.Context, jobPath string) error {
 	if verify == nil {
 		verify = verifyHealth
 	}
-	expected := staged.Manifest
-	if err := verify(ctx, job.HealthURL, expected); err != nil {
-		return fail(job.StatePath, state, fmt.Errorf("verify Herdr plugin update: %w", err))
+	if job.NativeBackend != "" {
+		err = installNative(ctx, job, staged, verify)
+	} else {
+		err = verify(context.WithoutCancel(ctx), job.HealthURL, staged.Manifest)
+	}
+	if err != nil {
+		return fail(job.StatePath, state, err)
 	}
 
 	state.State = "succeeded"
@@ -225,12 +227,18 @@ func validateJob(job Job) error {
 	if job.ReleaseRoot == "" || !filepath.IsAbs(job.ReleaseRoot) {
 		return errors.New("release_root must be absolute")
 	}
-	if job.HerdrBin == "" || !filepath.IsAbs(job.HerdrBin) {
-		return errors.New("herdr_bin must be absolute")
-	}
-	info, err := os.Stat(job.HerdrBin)
-	if err != nil || info.IsDir() || info.Mode()&0o111 == 0 {
-		return errors.New("herdr_bin must be an executable file")
+	switch job.NativeBackend {
+	case "hc", "rex":
+	case "":
+		if !filepath.IsAbs(job.HerdrBin) {
+			return errors.New("herdr_bin must be absolute")
+		}
+		info, err := os.Stat(job.HerdrBin)
+		if err != nil || info.IsDir() || info.Mode()&0o111 == 0 {
+			return errors.New("herdr_bin must be an executable file")
+		}
+	default:
+		return errors.New("native_backend must be hc or rex")
 	}
 	if !semverPattern.MatchString(job.TargetVersion) {
 		return errors.New("target_version must be semantic versioned")
@@ -242,6 +250,9 @@ func validateJob(job Job) error {
 		return errors.New("state_path must be absolute")
 	}
 	if job.DeployAppFirst {
+		if job.NativeBackend != "" {
+			return errors.New("app deployment is only available on the Herdr TUI relay")
+		}
 		origin, originErr := setuphelper.NormalizeOrigin(job.ExpectedAppOrigin, false)
 		if originErr != nil || origin != job.ExpectedAppOrigin {
 			return errors.New("expected_app_origin must be a canonical HTTPS origin")
@@ -254,18 +265,6 @@ func validateJob(job Job) error {
 		return errors.New("health_url must use HTTP on loopback")
 	}
 	return nil
-}
-
-func loadJob(filename string) (Job, error) {
-	data, err := os.ReadFile(filename)
-	if err != nil {
-		return Job{}, fmt.Errorf("read update job: %w", err)
-	}
-	var job Job
-	if err := json.Unmarshal(data, &job); err != nil {
-		return Job{}, fmt.Errorf("parse update job: %w", err)
-	}
-	return job, nil
 }
 
 func PruneOldReleases(releaseRoot string, keep ...string) error {
@@ -346,6 +345,18 @@ func Activate(releaseRoot, releaseDir string) error {
 	return os.Rename(temp, filepath.Join(releaseRoot, "current"))
 }
 
+func restartAndVerify(
+	ctx context.Context, releaseDir string, job Job, manifest relayrelease.Manifest,
+	verify func(context.Context, string, relayrelease.Manifest) error, args ...string,
+) error {
+	restartServices(ctx, releaseDir, args...)
+	return verify(context.WithoutCancel(ctx), job.HealthURL, manifest)
+}
+
+func matchesReleaseIdentity(manifest relayrelease.Manifest, version, revision string) bool {
+	return version == manifest.Version && strings.EqualFold(revision, manifest.Revision)
+}
+
 func verifyHealth(ctx context.Context, healthURL string, manifest relayrelease.Manifest) error {
 	client := &http.Client{Timeout: 2 * time.Second}
 	ticker := time.NewTicker(500 * time.Millisecond)
@@ -369,8 +380,7 @@ func verifyHealth(ctx context.Context, healthURL string, manifest relayrelease.M
 			response.Body.Close()
 			if decodeErr == nil && response.StatusCode == http.StatusOK &&
 				health.Status == "ok" &&
-				health.ReleaseVersion == manifest.Version &&
-				strings.EqualFold(health.Revision, manifest.Revision) &&
+				matchesReleaseIdentity(manifest, health.ReleaseVersion, health.Revision) &&
 				(manifest.WebHash == "" || strings.EqualFold(health.BundleHash, manifest.WebHash)) {
 				return nil
 			}
@@ -389,60 +399,8 @@ func verifyHealth(ctx context.Context, healthURL string, manifest relayrelease.M
 	}
 }
 
-func acquireLock(filename string) (*os.File, error) {
-	file, err := os.OpenFile(filename, os.O_CREATE|os.O_RDWR, 0o600)
-	if err != nil {
-		return nil, err
-	}
-	if err := syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
-		file.Close()
-		return nil, ErrConcurrent
-	}
-	_ = file.Truncate(0)
-	_, _ = fmt.Fprintf(file, "%d\n", os.Getpid())
-	_ = file.Sync()
-	return file, nil
-}
-
 func writeState(filename string, state State) error {
-	data, err := json.MarshalIndent(state, "", "  ")
-	if err != nil {
-		return err
-	}
-	data = append(data, '\n')
-	directory := filepath.Dir(filename)
-	if err := os.MkdirAll(directory, 0o700); err != nil {
-		return err
-	}
-	temp, err := os.CreateTemp(directory, ".update-state.")
-	if err != nil {
-		return err
-	}
-	tempName := temp.Name()
-	defer os.Remove(tempName)
-	if err := temp.Chmod(0o600); err != nil {
-		temp.Close()
-		return err
-	}
-	if _, err := temp.Write(data); err != nil {
-		temp.Close()
-		return err
-	}
-	if err := temp.Sync(); err != nil {
-		temp.Close()
-		return err
-	}
-	if err := temp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tempName, filename); err != nil {
-		return err
-	}
-	dir, err := os.Open(directory)
-	if err == nil {
-		err = dir.Sync()
-		_ = dir.Close()
-	}
+	_, err := atomicfile.WriteJSON(filename, state, 0o600)
 	return err
 }
 

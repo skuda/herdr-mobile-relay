@@ -79,27 +79,66 @@ async function closeExactNotification(tag) {
     if (notification.tag === tag) notification.close();
   }
 }
-function legacyNotificationPayload(payload) {
-  if (!payload || typeof payload !== 'object'
-    || typeof payload.title !== 'string' || !payload.title
-    || typeof payload.url !== 'string') return null;
-  const actions = [];
+
+function waitingTag(key) {
+  if (key.category !== 'attention' && key.category !== 'question') return '';
+  return 'waiting:' + JSON.stringify([self.registration.scope, key.device_id, key.server_session_id, key.pane_id]);
+}
+
+function waitingSequence(value) {
+  return Number.isSafeInteger(value) && value > 0 ? value : 0;
+}
+
+function notificationOptions(payload, tag) {
   return {
-    title: payload.title,
-    options: {
-      body: typeof payload.body === 'string' ? payload.body : '',
-      tag: typeof payload.tag === 'string' ? payload.tag : '',
-      icon: HERDR_NOTIFICATION_ICON,
-      badge: HERDR_NOTIFICATION_BADGE,
-      actions,
-      data: {
-        legacyURL: safeAppURL(payload.url).href,
-      },
+    body: typeof payload.body === 'string' ? payload.body : '',
+    tag,
+    renotify: false,
+    icon: HERDR_NOTIFICATION_ICON,
+    badge: HERDR_NOTIFICATION_BADGE,
+    actions: androidNotificationActions(payload),
+    data: {
+      key: payload.key,
+      eventRef: typeof payload.event_ref === 'string' ? payload.event_ref : '',
+      actionRefs: payload.action_refs && typeof payload.action_refs === 'object' ? payload.action_refs : {},
+      url: safeAppURL(payload.url).href,
     },
   };
 }
 
+async function displayPush(payload) {
+  const sequence = waitingSequence(payload.waiting_seq);
+  const tag = sequence && waitingTag(payload.key);
+  const title = typeof payload.title === 'string' && payload.title ? payload.title : 'Herdr';
+  if (!tag) {
+    const exactTag = notificationTag(payload.key);
+    await closeExactNotification(exactTag);
+    if (payload.retract !== true) {
+      await self.registration.showNotification(title, notificationOptions(payload, exactTag));
+    }
+    return;
+  }
 
+  const [displayed] = await self.registration.getNotifications({tag});
+  const displayedSequence = waitingSequence(displayed?.data?.waitingSeq);
+  if (payload.retract === true) {
+    if (displayed && displayedSequence <= sequence) displayed.close();
+    return;
+  }
+
+  if (displayedSequence > sequence) {
+    // A push must show a notification or the browser may show its own or penalize the subscription.
+    const {body, icon, badge, actions, data} = displayed;
+    await self.registration.showNotification(displayed.title, {body, icon, badge, actions, data, tag, renotify: false});
+    return;
+  }
+
+  const options = notificationOptions(payload, tag);
+  options.data.waitingSeq = sequence;
+  await self.registration.showNotification(title, options);
+}
+
+let pushQueue = Promise.resolve();
 self.addEventListener('push', event => {
   let payload;
   try {
@@ -107,38 +146,11 @@ self.addEventListener('push', event => {
   } catch (_err) {
     payload = null;
   }
-  if (!payload || payload.v !== 1 || !validPushEventKey(payload.key)) {
-    const legacy = legacyNotificationPayload(payload);
-    if (legacy) event.waitUntil(self.registration.showNotification(legacy.title, legacy.options));
-    return;
-  }
+  if (!payload || payload.v !== 1 || !validPushEventKey(payload.key)) return;
 
-  const tag = notificationTag(payload.key);
-  event.waitUntil((async () => {
-    // Replacement and resolution are both scoped to the complete event key.
-    // Never close a prefix or another revision's notification.
-    await closeExactNotification(tag);
-    if (payload.retract === true) return;
-
-    const options = {
-      body: typeof payload.body === 'string' ? payload.body : '',
-      tag,
-      renotify: false,
-      icon: HERDR_NOTIFICATION_ICON,
-      badge: HERDR_NOTIFICATION_BADGE,
-      actions: androidNotificationActions(payload),
-      data: {
-        key: payload.key,
-        eventRef: typeof payload.event_ref === 'string' ? payload.event_ref : '',
-        actionRefs: payload.action_refs && typeof payload.action_refs === 'object' ? payload.action_refs : {},
-        url: safeAppURL(payload.url).href,
-      },
-    };
-    await self.registration.showNotification(
-      typeof payload.title === 'string' && payload.title ? payload.title : 'Herdr',
-      options,
-    );
-  })());
+  const work = pushQueue.then(() => displayPush(payload));
+  pushQueue = work.catch(() => {});
+  event.waitUntil(work);
 });
 
 function notificationOpenRequest(data, action) {
@@ -164,9 +176,6 @@ function notificationOpenRequest(data, action) {
     url.searchParams.set('push_action_ref', actionRef);
   }
   return {
-    // 0.19.1 only recognizes this name. Newer clients accept both this legacy
-    // envelope and the typed fields below, so a just-activated worker cannot
-    // lose a click while an older page is still controlled.
     type: 'herdr_notification_click',
     mode: safeAction ? 'revalidate_action' : 'thread',
     key: data.key,
@@ -197,11 +206,6 @@ async function openOrFocusApp(request) {
 self.addEventListener('notificationclick', event => {
   event.notification.close();
   const data = event.notification.data || {};
-  if (typeof data.legacyURL === 'string') {
-    const url = safeAppURL(data.legacyURL).href;
-    event.waitUntil(openOrFocusApp({type: 'herdr_notification_click', url}));
-    return;
-  }
   if (!validPushEventKey(data.key)) return;
   event.waitUntil(openOrFocusApp(notificationOpenRequest(data, event.action)));
 });

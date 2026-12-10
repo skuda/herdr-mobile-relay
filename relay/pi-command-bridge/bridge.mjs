@@ -220,6 +220,25 @@ async function resolveLinks(input) {
   return resolved || '/';
 }
 
+export function bridgeIdentity(env) {
+  // HC_SESSION can be exported for CLI use outside a core terminal.
+  const hc = env.HC_TERMINAL_ID || env.HC_TERMINAL_SOCKET;
+  if (!hc && !env.HERDR_PANE_ID && !env.HERDR_SOCKET_PATH) {
+    const pane = env.REX_BLOCK;
+    if (!/^block:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(pane)) return null;
+    try {
+      // Keep .. components until instanceIdentity has resolved symlinks.
+      const path = /^unix:\/\/[^/?#]*(\/[^?#]*)/i.exec(env.REX_SERVER)?.[1];
+      if (!path || /[\x00-\x1f\x7f]/.test(env.REX_SERVER) || !URL.canParse(env.REX_SERVER)) return null;
+      return { pane, socketPath: decodeURIComponent(path) };
+    } catch { return null; }
+  }
+  const pane = hc ? env.HC_TERMINAL_ID : env.HERDR_PANE_ID;
+  const socketPath = hc ? env.HC_TERMINAL_SOCKET : env.HERDR_SOCKET_PATH;
+  if (!pane || pane.length > 160 || !socketPath) return null;
+  return { pane, socketPath };
+}
+
 export async function instanceIdentity(socketPath) {
   const path = await resolveLinks(socketPath);
   const stat = await lstat(path, { bigint: true });
@@ -269,9 +288,13 @@ export async function startBridge({ instance, pane, session, sessionFile, pid = 
         const request = JSON.parse(input);
         if (!request || typeof request !== 'object' || Array.isArray(request)
           || request.instance !== instance || request.pane !== pane
-          || (request.session !== session && (!sessionFile || request.session !== sessionFile))
+          || (request.operation !== 'identity' && request.session !== session && (!sessionFile || request.session !== sessionFile))
           || request.pid !== pid || !/^[a-f0-9]{32}$/.test(request.challenge)
           || closed) { socket.destroy(); return; }
+        if (request.operation === 'identity') {
+          socket.end(`${JSON.stringify({ instance, pane, pid, session, incarnation, challenge: request.challenge })}\n`);
+          return;
+        }
         if (['prompt_capability', 'send_prompt_unconfirmed'].includes(request.operation)) {
           if (!promptIngress) { socket.destroy(); return; }
           socket.end(`${JSON.stringify(promptIngress(request))}\n`);
@@ -317,11 +340,12 @@ export default function commandBridge(pi) {
   pi.on('resources_discover', () => { discovering = true; });
   pi.on('session_start', async (_event, ctx) => {
     if (ctx.mode !== 'tui' || !process.stdin.isTTY || globalThis[ownerKey]) return;
-    const pane = process.env.HERDR_PANE_ID;
-    const socketPath = process.env.HERDR_SOCKET_PATH;
+    const identity = bridgeIdentity(process.env);
+    if (!identity) return;
+    const { pane, socketPath } = identity;
     const session = ctx.sessionManager.getSessionId();
     const sessionFile = ctx.sessionManager.getSessionFile();
-    if (!pane || pane.length > 160 || !socketPath || !session) return;
+    if (!session) return;
     owner = {};
     globalThis[ownerKey] = owner;
     try {

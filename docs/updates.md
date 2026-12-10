@@ -10,10 +10,30 @@ The plugin installs a pre-built, checksum- and manifest-verified bundle for the
 exact version in `herdr-plugin.toml`. Updates atomically activate the
 executable, web app, and runtime wrappers, verify their exact version,
 revision, and web hash after restart, and roll back the complete release if
-verification fails.
+verification fails. That check does not need Herdr, herdr-core or Rex to be
+running. `herdr plugin install` then restarts active core and Rex relay
+services, which run from the same release.
 
-Phone-driven upgrades run `herdr plugin install` in a transient worker pinned
-to the release commit.
+The standalone `install.sh` refuses to replace the current release with an
+older version. For an intentional downgrade, use `ALLOW_DOWNGRADE=1 sh
+install.sh VERSION`. Reinstalling the same version is allowed.
+
+## Update relays from the phone
+
+Open **Settings → Updates**. On the Herdr TUI relay, this still runs
+`herdr plugin install` pinned to the release commit. Core and Rex can update
+from the phone only as installed background services. The first upgrade that
+enables this is manual: install the new release and restart those services.
+Foreground core and Rex relays must still be updated manually with
+`install.sh` and started again.
+
+A phone update restarts every active installed relay service on the computer.
+A service configured to run from a checkout restarts its checkout build.
+The worker checks that the relay you asked to update reports the new release.
+If a core or Rex update fails that check, the worker switches back to the
+previous release, restarts services again, and reports whether the requesting
+relay recovered. Other services are restarted on a best-effort basis; their
+health does not trigger a rollback.
 
 ## Upgrading to v0.23.0
 
@@ -24,8 +44,8 @@ Claude Code, Cursor, Qoder and Oh My Pi deliver updates after native records are
 written; OpenCode and Hermes still refresh recorded history periodically.
 
 Restart the relay after upgrading; the verified updater does this as part of
-activation. Enable Pi's optional integration with **Settings → Pi Integration**
-on its computer (controller access required). It defaults to off. Startup
+activation. Search Settings for **Pi Integration** and enable it for its computer
+(controller access required). It defaults to off. Startup
 refreshes only existing marker-owned installations in the relay's known Pi
 profiles; it never adopts an unowned directory. The setting reports per-profile
 results and also recognizes manual CLI installations.
@@ -62,7 +82,7 @@ a failed or exhausted automatic reload is shown as an actionable phone-load
 failure rather than retried indefinitely.
 
 If the app cannot load the new bundle, leave the pending update item in place
-and use **Load Update** once more from the existing app. If the bounded recovery
+and use **Load Update** once more under Updates in Settings. If the bounded recovery
 is exhausted, inspect the displayed version/build identity and deployment
 status; do not clear browser data or reinstall, because those actions discard
 the credentials and preferences the recovery is designed to preserve.
@@ -74,7 +94,8 @@ per-device credentials. The phone updater intentionally refuses this transport
 boundary because neither an app-first nor a relay-first rollout can keep the
 old phone connected.
 
-Upgrade each relay manually, exactly as for a fresh install:
+Installs older than 0.20.0 must be uninstalled before installing this version.
+Use the old installation to uninstall each relay, then install it again:
 
 ```bash
 herdr plugin install 0cv/herdr-mobile-relay
@@ -110,7 +131,7 @@ the automatic menu; it exists for unattended upgrades, not for this one.
 ## The deployment-owner role
 
 The relay-hosted app updates with its relay. For a separately hosted Cloudflare
-Pages app, configure exactly one stable relay as deployment owner with the
+Pages app, configure exactly one stable Herdr TUI relay as deployment owner with the
 `configure-app-deploy` action. The worker deploys and verifies the target app
 before it installs and restarts the relay; a failed download, compatibility
 check, deployment, or public-origin check leaves the current relay running.

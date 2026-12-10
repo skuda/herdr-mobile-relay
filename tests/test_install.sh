@@ -4,11 +4,25 @@ set -eu
 REPO_DIR=$(CDPATH='' cd "${0%/*}/.." && pwd)
 WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/herdr-install-test.XXXXXX")
 trap 'status=$?; rm -rf "$WORK_DIR"; exit $status' EXIT INT TERM
+go_tool="$(go env GOROOT)/bin/go"
 
 # Load the installer functions without executing main.
 sed '$d' "$REPO_DIR/install.sh" > "$WORK_DIR/install-functions.sh"
 # shellcheck source=/dev/null
 . "$WORK_DIR/install-functions.sh"
+
+(
+    export HOME="$WORK_DIR/home" XDG_CONFIG_HOME="$WORK_DIR/config" XDG_CACHE_HOME="$WORK_DIR/cache"
+    export HERDR_PLUGIN_CONFIG_DIR="$WORK_DIR/tui" HERDR_RELAY_BACKEND=rex
+    unset HERDR_RELAY_ENV
+    resolve_install_roots
+    test "$config_root" = "$XDG_CONFIG_HOME/herdr-mobile-relay-rex"
+    test "$cache_root" = "$XDG_CACHE_HOME/herdr-mobile-relay-rex"
+    HERDR_RELAY_ENV="$WORK_DIR/custom/relay.env"
+    resolve_install_roots
+    test "$config_root" = "$WORK_DIR/custom"
+    if (HERDR_RELAY_BACKEND=invalid resolve_install_roots); then exit 1; fi
+)
 
 release_json='{
   "assets": [{
@@ -78,7 +92,7 @@ legacy_home="$WORK_DIR/legacy-home"
 legacy_release="$legacy_home/.local/share/herdr-mobile-relay"
 legacy_config="$legacy_home/.config/herdr-mobile-relay"
 legacy_cache="$legacy_home/.cache/herdr-mobile-relay"
-mkdir -p "$legacy_config/device-auth" "$legacy_config/push" "$legacy_cache/claude-history" "$legacy_cache/uploads"
+mkdir -p "$legacy_config/device-auth" "$legacy_config/push"
 printf "HERDR_RELAY_TOKEN='legacy-token'\nHERDR_RELAY_INSTANCE_ID='legacy-instance'\n" > "$legacy_config/relay.env"
 printf 'https://app.example.test\n' > "$legacy_config/phone-app-origin-configured"
 printf '{"schema_version":1,"credentials":[]}\n' > "$legacy_config/device-auth/devices.json"
@@ -87,12 +101,6 @@ printf '{"state":"failed"}\n' > "$legacy_config/update-state.json"
 printf '{"state":"idle"}\n' > "$legacy_config/app-deploy-state.json"
 printf 'private-token\n' > "$legacy_config/github-token"
 chmod 600 "$legacy_config/github-token"
-printf '{"id":"legacy"}\n' > "$legacy_cache/activity.jsonl"
-printf '[]\n' > "$legacy_cache/activity.tombstones"
-mkdir -p "$legacy_cache/push"
-printf 'private-key\n' > "$legacy_cache/push/vapid_private.pem"
-printf 'verified\n' > "$legacy_cache/approval-verification-1"
-printf '{"history":["preserved"]}\n' > "$legacy_cache/claude-history/pane.json"
 HOME="$legacy_home"
 prepare_install_roots "$legacy_release" "$legacy_config" "$legacy_cache"
 test -f "$legacy_config/.herdr-mobile-relay-installation"
@@ -102,7 +110,6 @@ test "$(cat "$legacy_config/phone-app-origin-configured")" = "https://app.exampl
 test "$(cat "$legacy_config/device-auth/devices.json")" = '{"schema_version":1,"credentials":[]}'
 grep -F failed "$legacy_config/update-state.json" >/dev/null
 grep -F idle "$legacy_config/app-deploy-state.json" >/dev/null
-grep -F preserved "$legacy_cache/claude-history/pane.json" >/dev/null
 
 symlink_config="$WORK_DIR/symlink-config"
 mkdir -p "$symlink_config"
@@ -113,25 +120,6 @@ if (write_install_sentinel "$symlink_config" config) 2>/dev/null; then
     exit 1
 fi
 test ! -e "$symlink_config/.herdr-mobile-relay-installation"
-
-xdg_home="$WORK_DIR/xdg-home"
-xdg_release="$xdg_home/.local/share/herdr-mobile-relay"
-xdg_config="$xdg_home/.config/herdr-mobile-relay"
-old_cache="$xdg_home/.cache/herdr-mobile-relay"
-new_cache="$xdg_home/custom-cache/herdr-mobile-relay"
-mkdir -p "$xdg_config/push" "$old_cache/claude-history"
-printf "HERDR_RELAY_TOKEN='xdg-token'\n" > "$xdg_config/relay.env"
-printf '[]\n' > "$xdg_config/push/subscriptions.json"
-printf '{"history":["migrated"]}\n' > "$old_cache/claude-history/pane.json"
-mkdir -p "$new_cache"
-printf '#!/bin/sh\n' > "$new_cache/post-install.sh"
-printf 'legacy waiter\n' > "$new_cache/post-install.log"
-HOME="$xdg_home"
-prepare_install_roots "$xdg_release" "$xdg_config" "$new_cache"
-test ! -e "$old_cache"
-grep -F migrated "$new_cache/claude-history/pane.json" >/dev/null
-grep -F 'legacy waiter' "$new_cache/post-install.log" >/dev/null
-test -f "$new_cache/.herdr-mobile-relay-installation"
 
 timeout_started=$(date +%s)
 if run_with_timeout 1 sleep 3; then
@@ -273,5 +261,70 @@ run_signal_install wget commits
 run_signal_install wget archive
 run_signal_install curl commits
 run_signal_install curl archive
+
+(
+    export HOME="$WORK_DIR/version-home" XDG_CONFIG_HOME="$WORK_DIR/version-config" XDG_CACHE_HOME="$WORK_DIR/version-cache"
+    export INSTALL_ROOT="$WORK_DIR/version-install" BIN_DIR="$WORK_DIR/version-bin" WORK_DIR
+    unset VERSION ALLOW_DOWNGRADE HERDR_RELAY_ENV HERDR_PLUGIN_CONFIG_DIR HERDR_RELAY_BACKEND
+    resolve_install_roots
+    prepare_install_roots "$INSTALL_ROOT" "$config_root" "$cache_root"
+
+    mkdir -p "$WORK_DIR/bundle" "$INSTALL_ROOT/releases/previous"
+    previous_manifest="$INSTALL_ROOT/releases/previous/release-manifest.json"
+    ln -s releases/previous "$INSTALL_ROOT/current"
+    cat > "$WORK_DIR/bundle/herdr-mobile-relay" <<'EOF'
+#!/bin/sh
+case "$1" in
+    verify-release|seal-release|prune-releases) exit 0 ;;
+    activate-release) ln -sfn "$3" "$2/current" ;;
+    *) exit 1 ;;
+esac
+EOF
+    chmod +x "$WORK_DIR/bundle/herdr-mobile-relay"
+    cat > "$WORK_DIR/reinstall.sh" <<'EOF'
+. "$WORK_DIR/install-functions.sh"
+herdr_download_token=
+fetch_json() { printf '{"sha":"%040d"}\n' 0; }
+fetch() {
+    case "$1" in
+        */checksums.txt)
+            printf '{\n  "version": "%s",\n  "revision": "%040d"\n}\n' "$version" 0 > "$WORK_DIR/bundle/release-manifest.json"
+            tar -czf "$WORK_DIR/bundle.tar.gz" -C "$WORK_DIR/bundle" .
+            printf '%s  %s\n' "$(sha256_file "$WORK_DIR/bundle.tar.gz")" "$archive" > "$2"
+            ;;
+        *) cp "$WORK_DIR/bundle.tar.gz" "$2" ;;
+    esac
+}
+main "$@"
+EOF
+    printf '{"schema":1,"version":"1.10.0","revision":"fixture","target":"linux/amd64","files":{"herdr-mobile-relay":"fixture"}}\n' > "$previous_manifest"
+    if sh "$WORK_DIR/reinstall.sh" 1.9.9 > "$WORK_DIR/refusal" 2>&1; then exit 1; fi
+    grep -F 'could not determine the current release version' "$WORK_DIR/refusal"
+    test "$(readlink "$INSTALL_ROOT/current")" = releases/previous
+
+    printf '{\n  "version": "1.10.0"\n}\n' > "$previous_manifest"
+    if sh "$WORK_DIR/reinstall.sh" 1.9.9 > "$WORK_DIR/refusal" 2>&1; then exit 1; fi
+    grep -F 'refusing to downgrade from 1.10.0 to 1.9.9' "$WORK_DIR/refusal"
+    test "$(readlink "$INSTALL_ROOT/current")" = releases/previous
+
+    cat > "$WORK_DIR/old-worker.go" <<'EOF'
+package main
+import ("os"; "os/exec"; "syscall")
+func main() {
+    lock, err := os.OpenFile(os.Args[1], os.O_CREATE|os.O_RDWR, 0600)
+    if err != nil { panic(err) }
+    defer lock.Close()
+    if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil { panic(err) }
+    cmd := exec.Command("sh", os.Args[2:]...)
+    cmd.Stderr = os.Stderr
+    if err := cmd.Run(); err != nil { panic(err) }
+}
+EOF
+    GOTOOLCHAIN=local "$go_tool" run "$WORK_DIR/old-worker.go" "$INSTALL_ROOT/update.lock" "$WORK_DIR/reinstall.sh" 1.10.0
+    grep -F '"version": "1.10.0"' "$INSTALL_ROOT/current/release-manifest.json"
+    printf '{"version":"1.10.0"}\n' > "$INSTALL_ROOT/current/release-manifest.json"
+    ALLOW_DOWNGRADE=1 sh "$WORK_DIR/reinstall.sh" 1.9.9
+    grep -F '"version": "1.9.9"' "$INSTALL_ROOT/current/release-manifest.json"
+)
 
 echo "install shell tests passed"

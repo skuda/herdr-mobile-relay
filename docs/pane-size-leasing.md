@@ -3,11 +3,23 @@
 Resize Session lets a controller phone resize the shared pane to fit itself
 while it has the pane open. It is on by default per device; a saved off choice
 stays off. Lease Terminal Height stays off by default and requires Resize Session.
-The cost remains: **while a phone holds a lease, the desktop and SSH
+The cost remains: **on the TUI backend, while a phone holds a lease, the desktop and SSH
 views of that pane look garbled.** This page records the design, the safety
 boundary every write passes through, the cleanup budget, and the risks that
 remain. User-facing behavior is in
 [mobile-app.md](mobile-app.md#mobile-terminal).
+
+## herdr-core
+
+Core supports the same opt-in leases through a held framed terminal attachment,
+not a TTY ioctl. The shared grid and PTY resize together: herdr-app shows the
+phone's layout, and a later desktop resize takes precedence. The narrowest
+leased width and shortest explicitly leased height win among phone clients.
+Width-only leases retain the height captured at first acquisition; unlike the
+TUI's width-only ioctl, a core attachment must supply both dimensions.
+Closing the attachment on release, expiry, disconnect or shutdown lets core
+restore the previous viewer's size. A replaced terminal is never reattached
+automatically. The TUI-specific limitations below do not apply to core.
 
 ## Why the garbling is inherent
 
@@ -24,12 +36,12 @@ the relay side can fix that; a Herdr-owned resize API is the proper fix (see
 
 | Element | Behavior |
 | --- | --- |
-| Capabilities | `pane_size_opt_in` and `pane_size_opt_in_rows`, advertised only by relays built for darwin or linux. `pane_size_lease` / `pane_size_lease_rows` are never advertised: apps up to 0.22.7 lease automatically when they see them. No operator flag. |
+| Capabilities | `pane_size_opt_in` and `pane_size_opt_in_rows`, advertised on core, or by TUI relays built for darwin or linux. `pane_size_lease` / `pane_size_lease_rows` are never advertised: apps up to 0.22.7 lease automatically when they see them. No operator flag. |
 | `lease_pane_size` | Acquire and renew. Must carry `opt_in: true`; otherwise it fails with "Resize Session is unavailable on this relay" before any Herdr, process or TTY access. Carries `columns` (40–240) and optionally `rows` (10–120). Result data: applied `columns` and `rows`. |
 | `release_pane_size` | Idempotent cleanup. Without `immediate` the lease lapses after a 10 s navigation grace; `immediate: true` (sent when the user turns the switch off) skips it. |
 | Authorization | Both are controller-only ordered mutations with exact target validation (`validateExactPaneTarget`); release keeps the stale-target cleanup allowance. Readers are denied. |
 | Disconnect | A departing connection's leases are released immediately. |
-| Pane reads | Client-supplied `terminal_columns`/`terminal_rows` are always stripped. A client that itself holds an active lease on the pane reads it at the leased geometry (viewport-only read); everyone else reads it at Herdr's size. |
+| Pane reads | Client-supplied `terminal_columns`/`terminal_rows` are always stripped. A client that itself holds an active lease on the pane reads it at the size the lease applied (viewport-only read); everyone else reads it at Herdr's size. |
 | Settling | For 3 s after a lease actually changes the size, viewport-only frames carry `resize_settling` so the app does not commit redrawn rows to history. |
 
 Compatibility matrix:
@@ -54,14 +66,18 @@ only in the navigation grace; a lease reply arriving after that is ignored.
 Constants: `LeaseTTL` 120 s (rides out hidden-tab timer clamping),
 `ReleaseGrace` 10 s, sweep every 1 s. Several clients on one pane get the
 narrowest leased width and, if any client leases rows, the shortest leased
-height. A width-only lease never changes the height: `TIOCSWINSZ` writes both
+height. A lease never makes the pane wider or taller than its own size:
+Herdr's grid stays at that size, so longer lines would wrap in it. A lease
+larger than the pane is answered with the pane's own size and writes nothing.
+A width-only lease never changes the height: `TIOCSWINSZ` writes both
 dimensions, so the unchanged one is written back with the value just read
 through the same descriptor, and the pixel fields are always preserved.
 
 At acquisition the current size becomes the baseline (restore point). During
 an active lease, a dimension found changed since the last write was changed
 locally and becomes that dimension's new baseline; the lease size is then
-applied again.
+applied again. The baseline is also the size cap, so it relies on the pane
+not being left at a leased size by an earlier restore that failed.
 
 ## Identity boundary
 

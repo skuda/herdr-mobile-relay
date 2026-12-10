@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
@@ -47,7 +48,7 @@ type indexedEntry struct {
 	Offset int64  `json:"offset"`
 	End    int64  `json:"end"`
 	Digest string `json:"digest"`
-	Entry  Entry  `json:"entry"`
+	storedProjection
 }
 
 type pendingIndexedTool struct {
@@ -81,6 +82,7 @@ func openSnapshotIndex(root, snapshotID string, metadata snapshotMetadata) (*sna
 	if err == nil {
 		if chmodErr := os.Chmod(path, 0o600); chmodErr != nil {
 			_ = db.Close()
+			_ = os.Remove(path)
 			return nil, chmodErr
 		}
 	}
@@ -210,14 +212,6 @@ type preparedIndexedRecord struct {
 	writes      bool
 }
 
-func (s *snapshotIndex) applyRecord(agent, revision string, record JSONLRecord) (projectionResult, error) {
-	results, err := s.applyRecords(agent, revision, []JSONLRecord{record})
-	if len(results) == 0 {
-		return projectionResult{}, err
-	}
-	return results[0], err
-}
-
 func (s *snapshotIndex) applyRecords(agent, revision string, records []JSONLRecord) ([]projectionResult, error) {
 	if s == nil {
 		return nil, errors.New("conversation snapshot is closed")
@@ -285,7 +279,8 @@ func (s *snapshotIndex) applyRecords(agent, revision string, records []JSONLReco
 				continue
 			}
 			stored := indexedEntry{
-				Offset: item.entry.Offset, End: item.record.End, Digest: recordDigest(item.record.Raw), Entry: item.entry.Entry,
+				Offset: item.entry.Offset, End: item.record.End, Digest: recordDigest(item.record.Raw),
+				storedProjection: storeProjection(item.entry.Entry),
 			}
 			encoded, err := json.Marshal(stored)
 			if err != nil {
@@ -350,6 +345,12 @@ func (s *snapshotIndex) entriesBefore(boundary int64, limit int) ([]projectedEnt
 			if offset >= boundary || json.Unmarshal(value, &stored) != nil || stored.Offset != offset {
 				return errSnapshotCorrupt
 			}
+			for _, index := range stored.AmbiguousEditInputs {
+				if index < 0 || index >= len(stored.Entry.Tools) {
+					return errSnapshotCorrupt
+				}
+				stored.Entry.Tools[index].ambiguousEditInput = true
+			}
 			result = append(result, projectedEntry{Offset: stored.Offset, Entry: stored.Entry})
 			key, value = cursor.Prev()
 		}
@@ -358,9 +359,7 @@ func (s *snapshotIndex) entriesBefore(boundary int64, limit int) ([]projectedEnt
 	if err != nil {
 		return nil, false, err
 	}
-	for left, right := 0, len(result)-1; left < right; left, right = left+1, right-1 {
-		result[left], result[right] = result[right], result[left]
-	}
+	slices.Reverse(result)
 	checkBefore := boundary
 	if len(result) > 0 {
 		checkBefore = result[0].Offset
@@ -390,10 +389,6 @@ func (s *snapshotIndex) entriesBefore(boundary int64, limit int) ([]projectedEnt
 		return nil, false, err
 	}
 	return result, hasMore, nil
-}
-
-func (s *snapshotIndex) count() (int, error) {
-	return s.countWithCheckpoint(nil)
 }
 
 func (s *snapshotIndex) countWithCheckpoint(checkpoint func() error) (int, error) {

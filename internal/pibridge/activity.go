@@ -3,13 +3,10 @@ package pibridge
 import (
 	"bufio"
 	"context"
-	"crypto/rand"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
-	"os"
 	"strings"
 	"time"
 
@@ -80,11 +77,10 @@ func activityRead(ctx context.Context, identity Identity, operation, cursor stri
 	if err := checkPeer(conn.Conn.(*net.UnixConn), identity.PID); err != nil {
 		return err
 	}
-	var nonce [16]byte
-	if _, err := rand.Read(nonce[:]); err != nil {
+	challenge, err := newChallenge()
+	if err != nil {
 		return err
 	}
-	challenge := hex.EncodeToString(nonce[:])
 	if err := conn.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
 		return err
 	}
@@ -106,8 +102,7 @@ func activityRead(ctx context.Context, identity Identity, operation, cursor stri
 		if err := decodeBridge(scanner.Bytes(), &frame); err != nil {
 			return err
 		}
-		after, err := owned(conn.path, true)
-		if err != nil || !os.SameFile(conn.before, after) || frame.Identity != identity || frame.Challenge != challenge || len(frame.Incarnation) != 36 || (incarnation != "" && incarnation != frame.Incarnation) {
+		if conn.replaced() || frame.Identity != identity || frame.Challenge != challenge || len(frame.Incarnation) != 36 || (incarnation != "" && incarnation != frame.Incarnation) {
 			return errors.New("activity source replaced")
 		}
 		incarnation = frame.Incarnation
@@ -142,12 +137,12 @@ func validateActivityFrame(frame ActivityFrame) error {
 		if frame.Page.SourceRevision == "" || frame.Page.Capabilities == nil || frame.Page.Capabilities.Source != "pi_events" {
 			return errors.New("invalid activity snapshot")
 		}
-		if len(frame.Page.Provisional) > 16 {
-			return errors.New("activity provisional limit")
+		if len(frame.Page.Provisional) > 16 || len(frame.Page.Entries) > 200 {
+			return errors.New("activity page exceeds limits")
 		}
-		entries = append(append([]conversation.Entry{}, frame.Page.Entries...), frame.Page.Provisional...)
+		entries = append(append(append([]conversation.Entry{}, entries...), frame.Page.Entries...), frame.Page.Provisional...)
 	}
-	if len(entries) > 216 || len(frame.Remove) > 200 {
+	if len(frame.Entries) > 200 || len(entries) > 216 || len(frame.Remove) > 200 {
 		return errors.New("activity frame exceeds limits")
 	}
 	for _, entry := range entries {
@@ -155,7 +150,7 @@ func validateActivityFrame(frame ActivityFrame) error {
 			return errors.New("invalid activity entry")
 		}
 		for _, tool := range entry.Tools {
-			if len(tool.ID) > 256 || len(tool.ParentID) > 256 || len(tool.Name) > 160 || len(tool.Input) > 16384 || len(tool.Output) > 16384 || (tool.State != "" && tool.State != "running" && tool.State != "completed" && tool.State != "failed") {
+			if tool.Diff != nil || len(tool.ID) > 256 || len(tool.ParentID) > 256 || len(tool.Name) > 160 || len(tool.Input) > 16384 || len(tool.Output) > 16384 || (tool.State != "" && tool.State != "running" && tool.State != "completed" && tool.State != "failed") {
 				return errors.New("invalid activity tool")
 			}
 		}

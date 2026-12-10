@@ -3,8 +3,6 @@ package app
 import (
 	"context"
 	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"runtime"
 	"slices"
 	"strings"
@@ -12,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/0cv/herdr-mobile-relay/internal/coordinator"
 	"github.com/0cv/herdr-mobile-relay/internal/herdr"
 	"github.com/0cv/herdr-mobile-relay/internal/panesize"
 	"github.com/0cv/herdr-mobile-relay/internal/protocol"
@@ -117,7 +116,7 @@ func TestPaneSizeCapabilitiesAreOptInOnly(t *testing.T) {
 		t.Fatalf("production backend available = %v on %s", s.paneSizeM.Available(), runtime.GOOS)
 	}
 	for range 2 { // initial and subsequent capability snapshots
-		caps := s.effectiveCapabilitiesFor(herdr.ServerStatus{})
+		caps := s.effectiveCapabilitiesFor(s.herdrC.CapabilityStatus())
 		for _, legacy := range []string{"pane_size_lease", "pane_size_lease_rows"} {
 			if slices.Contains(caps, legacy) {
 				t.Fatalf("advertised legacy %s", legacy)
@@ -151,47 +150,14 @@ func TestPaneSizeCommandsOnAllIngresses(t *testing.T) {
 		t.Run(path, func(t *testing.T) {
 			s := testServer()
 			fakes := newPaneSizeFakes(s)
-			// Run installs the production handler; this mirrors its ordering up
-			// to dispatch so the request still crosses action classification,
-			// authorization, and target validation. A local connection is
-			// unauthenticated and therefore a controller.
-			s.hub.SetOnConnect(func(*transport.ClientConn) {})
-			s.hub.SetHandler(func(client *transport.ClientConn, msg map[string]any, admitted func()) {
-				defer admitted()
-				inbound, err := protocol.DecodeMap(msg)
-				if err != nil {
-					t.Error(err)
-					return
-				}
-				scope, known := protocol.ScopeFor(inbound)
-				if !known || !protocol.Compatible(inbound) {
-					t.Errorf("%s is no longer a compatible known action", inbound.Type)
-					return
-				}
-				if authorizationErr := s.authorizeDeviceAction(client, scope.Action, inbound.DeviceID); authorizationErr != nil {
-					t.Errorf("%s authorization: %#v", inbound.Type, authorizationErr)
-					return
-				}
-				_, authenticated := client.Identity()
-				if targetErr := validateExactPaneTarget(s.state, inbound, authenticated); targetErr != nil {
-					t.Errorf("%s target validation: %#v", inbound.Type, targetErr)
-					return
-				}
-				s.handlePaneSizeCommand(client, inbound)
-			})
+			useProductionHandler(t, s)
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
 			defer s.hub.Shutdown(context.Background())
 			var send func([]byte) error
 			var receive func() ([]byte, error)
 			if path == transport.TransportWebSocket {
-				httpServer := httptest.NewServer(http.HandlerFunc(s.hub.HandleWebSocket))
-				defer httpServer.Close()
-				conn, _, err := websocket.Dial(ctx, "ws"+strings.TrimPrefix(httpServer.URL, "http"), nil)
-				if err != nil {
-					t.Fatal(err)
-				}
-				defer conn.CloseNow()
+				conn := dialHub(t, s)
 				send = func(data []byte) error { return conn.Write(ctx, websocket.MessageText, data) }
 				receive = func() ([]byte, error) { _, data, err := conn.Read(ctx); return data, err }
 			} else {
@@ -277,31 +243,35 @@ func TestPaneSizeCommandsOnAllIngresses(t *testing.T) {
 	}
 }
 
-// Only a client that holds an active lease on a pane reads it at the leased
-// geometry; client-supplied values never select the resized read path.
-func TestPaneReadGeometryFollowsTheReadersOwnLease(t *testing.T) {
-	s := testServer()
-	newPaneSizeFakes(s)
-	message := func() map[string]any {
-		return map[string]any{"pane_id": "pane-1", "terminal_columns": 50, "terminal_rows": 12}
+type dispatchCheckingSizer struct {
+	paneSizer
+	beforeAcquire func()
+}
+
+func (s dispatchCheckingSizer) Acquire(ctx context.Context, clientID, paneID string, columns, rows int) (int, int, error) {
+	s.beforeAcquire()
+	if err := herdr.CheckDispatch(ctx); err != nil {
+		return 0, 0, err
 	}
-	other := message()
-	s.applyPaneReadLease("client-a", other)
-	if _, present := other["terminal_columns"]; present {
-		t.Fatalf("client-supplied geometry kept without a lease: %v", other)
-	}
-	if _, _, err := s.paneSizeM.Acquire(context.Background(), "client-a", "pane-1", 80, 0); err != nil {
-		t.Fatal(err)
-	}
-	owner := message()
-	s.applyPaneReadLease("client-a", owner)
-	if owner["terminal_columns"] != 80 || owner["terminal_rows"] != 40 {
-		t.Fatalf("lease holder read geometry = %v", owner)
-	}
-	reader := message()
-	s.applyPaneReadLease("client-b", reader)
-	if _, present := reader["terminal_columns"]; present {
-		t.Fatalf("a client without its own lease read the leased geometry: %v", reader)
+	return s.paneSizer.Acquire(ctx, clientID, paneID, columns, rows)
+}
+
+func TestPaneSizeLeaseRechecksExactTarget(t *testing.T) {
+	e := newPaneFrameEnv(t)
+	fakes := newPaneSizeFakes(e.server)
+	state := e.server.state
+	e.server.paneSizeM = dispatchCheckingSizer{paneSizer: e.server.paneSizeM, beforeAcquire: func() {
+		agent, _ := state.Agent("pane-1")
+		agent.TerminalID = "replacement"
+		state.CommitInventory([]*coordinator.AgentState{agent}, state.RevisionCounter())
+	}}
+
+	result := e.exchange(t, map[string]any{
+		"type": "lease_pane_size", "columns": 80, "opt_in": true, "target": e.target(t, "pane-1"),
+	})
+	expectCommandResult(t, result, "lease_pane_size", false, "failed", "Resize Session failed")
+	if _, _, writes := fakes.snapshot(); writes != 0 {
+		t.Fatalf("replaced terminal was resized: %d writes", writes)
 	}
 }
 

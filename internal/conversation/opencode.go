@@ -6,10 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/0cv/herdr-mobile-relay/internal/agentkind"
 	"github.com/0cv/herdr-mobile-relay/internal/agentroots"
 	"github.com/0cv/herdr-mobile-relay/internal/sqliteexec"
 )
@@ -22,7 +24,6 @@ const (
 
 type openCodeReader struct {
 	home     string
-	binary   string
 	executor sqliteexec.Executor
 	mu       sync.Mutex
 	cache    map[string]openCodeCacheEntry
@@ -70,47 +71,23 @@ type openCodeRow struct {
 }
 
 func newOpenCodeReader(home string) *openCodeReader {
-	return &openCodeReader{home: home, binary: "sqlite3", executor: sqliteexec.MustFromEnv(), cache: make(map[string]openCodeCacheEntry), layouts: make(map[string]openCodeLayoutEntry)}
-}
-
-func (r *openCodeReader) queryExec() sqliteexec.Executor {
-	return resolveQueryExecutor(r.executor, r.binary)
+	return &openCodeReader{home: home, executor: sqliteexec.New(), cache: make(map[string]openCodeCacheEntry), layouts: make(map[string]openCodeLayoutEntry)}
 }
 
 func (r *openCodeReader) databases() ([]string, string) {
-	if exec := r.queryExec(); exec == nil || !exec.Ready() {
-		return nil, "source_unavailable"
-	}
-	roots := agentroots.OpenCodeData(r.home)
-	databases := make([]string, 0, len(roots))
-	for index, candidate := range agentroots.OpenCodeDBs(r.home) {
-		if index >= len(roots) {
-			break
-		}
-		if path := containedRegularFile(candidate, roots[index]); path != "" {
-			databases = append(databases, path)
-		}
-	}
-	if len(databases) == 0 {
-		return nil, "source_unavailable"
-	}
-	return databases, ""
+	return containedDatabases(agentroots.OpenCodeData(r.home), agentroots.OpenCodeDBs(r.home))
 }
 
-func (r *openCodeReader) read(sessionID, before string, limit int) ([]Entry, bool, bool, openCodeRow, string) {
-	return r.readContext(context.Background(), sessionID, before, limit)
-}
-
-func (r *openCodeReader) readContext(ctx context.Context, sessionID, before string, limit int) ([]Entry, bool, bool, openCodeRow, string) {
+func (r *openCodeReader) readContext(ctx context.Context, sessionID, before string, limit int) nativeReadResult[openCodeRow] {
 	if !validOpenCodeSessionID(sessionID) {
-		return nil, false, false, openCodeRow{}, "invalid_session"
+		return nativeReadResult[openCodeRow]{Code: "invalid_session"}
 	}
 	if before != "" && (len(before) > 256 || strings.ContainsAny(before, "\x00\r\n")) {
-		return nil, false, false, openCodeRow{}, "invalid_cursor"
+		return nativeReadResult[openCodeRow]{Code: "invalid_cursor"}
 	}
 	databases, code := r.databases()
 	if code != "" {
-		return nil, false, false, openCodeRow{}, code
+		return nativeReadResult[openCodeRow]{Code: code}
 	}
 	firstFailure := ""
 	for _, database := range databases {
@@ -125,18 +102,18 @@ func (r *openCodeReader) readContext(ctx context.Context, sessionID, before stri
 			continue
 		}
 		if before != "" && rows[0].CursorFound == 0 {
-			return nil, false, false, openCodeRow{}, "invalid_cursor"
+			return nativeReadResult[openCodeRow]{Code: "invalid_cursor"}
 		}
 		metadata := rows[0]
 		metadata.Database = database
 		entries, corrupt := parseOpenCodeRows(rows)
 		metadata.pendingIDs = openCodePendingIDs(rows, entries)
-		return entries, hasMore, corrupt, metadata, ""
+		return nativeReadResult[openCodeRow]{Entries: entries, HasMore: hasMore, Corrupt: corrupt, Metadata: metadata}
 	}
 	if firstFailure != "" {
-		return nil, false, false, openCodeRow{}, firstFailure
+		return nativeReadResult[openCodeRow]{Code: firstFailure}
 	}
-	return nil, false, false, openCodeRow{}, "invalid_session"
+	return nativeReadResult[openCodeRow]{Code: "invalid_session"}
 }
 
 func openCodeStamp(database string) (openCodeFileStamp, bool) {
@@ -176,10 +153,6 @@ func (r *openCodeReader) storeQuery(key string, stamp openCodeFileStamp, rows []
 	}
 }
 
-func (r *openCodeReader) query(database, sessionID, before string, limit int) ([]openCodeRow, bool, string) {
-	return r.queryContext(context.Background(), database, sessionID, before, limit)
-}
-
 func (r *openCodeReader) queryContext(ctx context.Context, database, sessionID, before string, limit int) ([]openCodeRow, bool, string) {
 	stamp, stampOK := openCodeStamp(database)
 	cacheKey := fmt.Sprintf("%s\x00%s\x00%s\x00%d", database, sessionID, before, limit)
@@ -199,7 +172,7 @@ func (r *openCodeReader) queryContext(ctx context.Context, database, sessionID, 
 		// Upgraded store: OpenCode migrates sessions lazily, so a session
 		// with 2.x turns is read from the 2.x tables and any other session
 		// from the 1.x tables.
-		rows, hasMore, code = r.queryV2(ctx, database, sessionID, before, limit)
+		rows, hasMore, code = r.queryV2(ctx, database, sessionID, before, limit, layout.parts)
 		if code != "" {
 			return nil, false, code
 		}
@@ -214,7 +187,7 @@ func (r *openCodeReader) queryContext(ctx context.Context, database, sessionID, 
 			rows, hasMore = v1Rows, v1More
 		}
 	case layout.v2:
-		rows, hasMore, code = r.queryV2(ctx, database, sessionID, before, limit)
+		rows, hasMore, code = r.queryV2(ctx, database, sessionID, before, limit, layout.parts)
 	default:
 		rows, hasMore, code = r.queryV1(ctx, database, sessionID, before, limit)
 	}
@@ -231,8 +204,9 @@ func (r *openCodeReader) queryContext(ctx context.Context, database, sessionID, 
 // session/message/part; 2.x uses session_v2/session_message. A store upgraded
 // from 1.x keeps both.
 type openCodeLayout struct {
-	v1 bool
-	v2 bool
+	v1    bool
+	v2    bool
+	parts bool
 }
 
 type openCodeLayoutEntry struct {
@@ -251,8 +225,8 @@ func (r *openCodeReader) layoutContext(ctx context.Context, database string, sta
 	}
 	queryCtx, cancel := context.WithTimeout(ctx, openCodeQueryTimeout)
 	defer cancel()
-	raw, code := runSQLiteJSON(queryCtx, r.queryExec(), database,
-		`SELECT name FROM sqlite_master WHERE type='table' AND name IN ('session','message','part','session_v2','session_message');`,
+	raw, code := runSQLiteJSON(queryCtx, r.executor, database,
+		`SELECT name FROM sqlite_master WHERE type='table' AND name IN ('session','message','part','session_v2','session_message','session_part');`,
 		maxOpenCodeOutput)
 	if code != "" {
 		return openCodeLayout{}, code
@@ -268,8 +242,9 @@ func (r *openCodeReader) layoutContext(ctx context.Context, database string, sta
 		present[table.Name] = true
 	}
 	layout := openCodeLayout{
-		v1: present["session"] && present["message"] && present["part"],
-		v2: present["session_v2"] && present["session_message"],
+		v1:    present["session"] && present["message"] && present["part"],
+		v2:    present["session_v2"] && present["session_message"],
+		parts: present["session_part"],
 	}
 	if !layout.v1 && !layout.v2 {
 		return openCodeLayout{}, "query_failed"
@@ -320,10 +295,8 @@ func (r *openCodeReader) queryV1(ctx context.Context, database, sessionID, befor
 	return r.runRows(ctx, database, query, limit, false)
 }
 
-// queryV2 reads the OpenCode 2.x tables. Only user and assistant turns are
-// selected in SQL before LIMIT, so hidden turn types do not use page slots.
-// Turn order is session_message.seq.
-func (r *openCodeReader) queryV2(ctx context.Context, database, sessionID, before string, limit int) ([]openCodeRow, bool, string) {
+// queryV2 limits visible turns before joining parts so each turn takes one page slot.
+func (r *openCodeReader) queryV2(ctx context.Context, database, sessionID, before string, limit int, hasParts bool) ([]openCodeRow, bool, string) {
 	const visible = `type IN ('user','assistant')`
 	sessionHex := hex.EncodeToString([]byte(sessionID))
 	cursorCTE := `cursor AS (SELECT NULL AS seq WHERE 0)`
@@ -340,6 +313,15 @@ func (r *openCodeReader) queryV2(ctx context.Context, database, sessionID, befor
 		cursorFilter = ` AND EXISTS(SELECT 1 FROM cursor) AND m.seq < (SELECT seq FROM cursor)`
 		cursorFound = "EXISTS(SELECT 1 FROM cursor)"
 	}
+	partColumns := ""
+	partJoin := ""
+	order := `ORDER BY sm.seq DESC;`
+	if hasParts {
+		partColumns = `COALESCE(CAST(sp.ordinal AS TEXT),'') AS part_id,sp.data AS part_data,`
+		partJoin = `LEFT JOIN session_part AS sp ON sp.message_id=sm.id AND sp.session_id=s.id `
+		// runRows reverses both turn and part order.
+		order = `ORDER BY sm.seq DESC,sp.ordinal DESC;`
+	}
 	query := fmt.Sprintf(
 		`WITH %s,selected AS (`+
 			`SELECT m.id,m.type,m.seq,m.time_created,m.data FROM session_message AS m `+
@@ -348,9 +330,11 @@ func (r *openCodeReader) queryV2(ctx context.Context, database, sessionID, befor
 			`COALESCE(s.time_updated,0) AS time_updated,COALESCE(s.agent,'') AS agent,`+
 			`COALESCE(sm.id,'') AS message_id,COALESCE(sm.type,'') AS message_type,COALESCE(sm.time_created,0) AS time_created,`+
 			`COALESCE(sm.data,'null') AS message_data,`+
+			partColumns+
 			`EXISTS(SELECT 1 FROM session_message WHERE session_id=s.id) AS has_messages,%s AS cursor_found `+
 			`FROM session_v2 AS s LEFT JOIN selected AS sm ON 1=1 `+
-			`WHERE s.id=CAST(X'%s' AS TEXT) ORDER BY sm.seq DESC;`,
+			partJoin+
+			`WHERE s.id=CAST(X'%s' AS TEXT) `+order,
 		cursorCTE,
 		sessionHex,
 		visible,
@@ -365,7 +349,7 @@ func (r *openCodeReader) queryV2(ctx context.Context, database, sessionID, befor
 func (r *openCodeReader) runRows(ctx context.Context, database, query string, limit int, v2 bool) ([]openCodeRow, bool, string) {
 	queryCtx, cancel := context.WithTimeout(ctx, openCodeQueryTimeout)
 	defer cancel()
-	raw, code := runSQLiteJSON(queryCtx, r.queryExec(), database, query, maxOpenCodeOutput)
+	raw, code := runSQLiteJSON(queryCtx, r.executor, database, query, maxOpenCodeOutput)
 	if code != "" {
 		return nil, false, code
 	}
@@ -373,9 +357,7 @@ func (r *openCodeReader) runRows(ctx context.Context, database, query string, li
 	if err := json.Unmarshal(raw, &rows); err != nil {
 		return nil, false, "source_corrupt"
 	}
-	for left, right := 0, len(rows)-1; left < right; left, right = left+1, right-1 {
-		rows[left], rows[right] = rows[right], rows[left]
-	}
+	slices.Reverse(rows)
 	for index := range rows {
 		rows[index].V2 = v2
 		if v2 {
@@ -413,23 +395,15 @@ func (r *openCodeReader) runRows(ctx context.Context, database, query string, li
 // directory, and `opencode -s` resumes them there from any launch directory,
 // so the pane cwd is not evidence of ownership. Codex and Pi likewise resolve
 // by session ID alone.
-func (r *Reader) readOpenCode(sessionID, before string, limit int) (Page, error) {
+func (r *Reader) readOpenCode(sessionID string, limit int) ([]Entry, error) {
 	sessionID = strings.TrimSpace(sessionID)
-	if limit < 1 {
-		limit = defaultPageSize
+	limit = clampPageLimit(limit)
+	result := r.openCode.readContext(context.Background(), sessionID, "", limit)
+	if result.Code != "" {
+		return nil, ErrUnavailable
 	}
-	if limit > maxPageSize {
-		limit = maxPageSize
-	}
-	entries, hasMore, corrupt, metadata, code := r.openCode.read(sessionID, before, limit)
-	if code != "" {
-		return unavailableCode(code, "OpenCode conversation history is unavailable."), nil
-	}
-	normalizeEntriesForResponse(entries)
-	return Page{
-		Available: true, Entries: append([]Entry(nil), entries...),
-		HasMore: hasMore, Total: metadata.Total, SourceCorrupt: corrupt,
-	}, nil
+	normalizeEntriesForResponse(result.Entries)
+	return append([]Entry(nil), result.Entries...), nil
 }
 
 func validOpenCodeSessionID(value string) bool {
@@ -523,7 +497,8 @@ func parseOpenCodeRows(rows []openCodeRow) ([]Entry, bool) {
 				Metadata json.RawMessage `json:"metadata"`
 			} `json:"state"`
 		}
-		if json.Unmarshal([]byte(row.PartData), &part) != nil {
+		raw := []byte(row.PartData)
+		if json.Unmarshal(raw, &part) != nil {
 			corrupt = true
 			continue
 		}
@@ -539,13 +514,11 @@ func parseOpenCodeRows(rows []openCodeRow) ([]Entry, bool) {
 			}
 			entry.Text += text
 		case "tool":
-			input := ""
-			if len(part.State.Input) > 0 && string(part.State.Input) != "null" {
-				input = string(part.State.Input)
-			}
-			activity := newToolActivity(part.CallID, part.Tool, input)
+			activity := newOpenCodeToolActivity(part.CallID, part.Tool, part.State.Input, raw)
 			activity.State = openCodeToolState(part.State.Status)
-			activity.Output, activity.Truncated = clampText(sanitizeText(part.State.Output), maxEntryBytes)
+			var outputTruncated bool
+			activity.Output, outputTruncated = clampText(sanitizeText(part.State.Output), maxEntryBytes)
+			activity.Truncated = activity.Truncated || outputTruncated
 			activity.Error = part.State.Status == "error" || strings.TrimSpace(part.State.Error) != "" ||
 				openCodeExitFailed(part.State.Metadata)
 			if activity.Error {
@@ -564,10 +537,10 @@ func parseOpenCodeRows(rows []openCodeRow) ([]Entry, bool) {
 	return kept, corrupt
 }
 
-// parseOpenCodeV2Rows maps OpenCode 2.x session_message rows (one per turn) to
-// entries. The role is the row type; assistant parts live in data.content.
+// parseOpenCodeV2Rows reads the inline body only when a turn has no part rows.
 func parseOpenCodeV2Rows(rows []openCodeRow) ([]Entry, bool) {
 	entries := make([]Entry, 0, len(rows))
+	index := make(map[string]int, len(rows))
 	corrupt := false
 	for _, row := range rows {
 		if row.MessageID == "" {
@@ -581,6 +554,24 @@ func parseOpenCodeV2Rows(rows []openCodeRow) ([]Entry, bool) {
 			corrupt = true
 			continue
 		}
+		at, seen := index[row.MessageID]
+		if !seen {
+			entry := Entry{ID: row.MessageID, Role: row.MessageType}
+			if row.Created > 0 {
+				entry.Timestamp = time.UnixMilli(row.Created).UTC().Format(time.RFC3339Nano)
+			}
+			at = len(entries)
+			index[row.MessageID] = at
+			entries = append(entries, entry)
+		}
+		entry := &entries[at]
+		if row.PartID != "" {
+			if parseOpenCodeV2Content(entry, []json.RawMessage{json.RawMessage(row.PartData)}) {
+				corrupt = true
+			}
+			continue
+		}
+
 		var data struct {
 			Text    string            `json:"text"`
 			Content []json.RawMessage `json:"content"`
@@ -589,21 +580,21 @@ func parseOpenCodeV2Rows(rows []openCodeRow) ([]Entry, bool) {
 			corrupt = true
 			continue
 		}
-		entry := Entry{ID: row.MessageID, Role: row.MessageType}
-		if row.Created > 0 {
-			entry.Timestamp = time.UnixMilli(row.Created).UTC().Format(time.RFC3339Nano)
-		}
 		if row.MessageType == "user" {
 			entry.Text = sanitizeText(data.Text)
-		} else if itemCorrupt := parseOpenCodeV2Content(&entry, data.Content); itemCorrupt {
+		} else if parseOpenCodeV2Content(entry, data.Content) {
 			corrupt = true
 		}
+	}
+
+	kept := entries[:0]
+	for _, entry := range entries {
 		entry.Text, entry.Truncated = clampText(entry.Text, maxEntryBytes)
 		if entry.Text != "" || len(entry.Tools) > 0 {
-			entries = append(entries, entry)
+			kept = append(kept, entry)
 		}
 	}
-	return entries, corrupt
+	return kept, corrupt
 }
 
 func parseOpenCodeV2Content(entry *Entry, items []json.RawMessage) bool {
@@ -638,13 +629,11 @@ func parseOpenCodeV2Content(entry *Entry, items []json.RawMessage) bool {
 			}
 			entry.Text += text
 		case "tool":
-			input := ""
-			if len(item.State.Input) > 0 && string(item.State.Input) != "null" {
-				input = string(item.State.Input)
-			}
-			activity := newToolActivity(item.ID, item.Name, input)
+			activity := newOpenCodeToolActivity(item.ID, item.Name, item.State.Input, raw)
 			activity.State = openCodeToolState(item.State.Status)
-			activity.Output, activity.Truncated = clampText(sanitizeText(openCodeV2ToolOutput(item.State.Content, item.State.Output)), maxEntryBytes)
+			var outputTruncated bool
+			activity.Output, outputTruncated = clampText(sanitizeText(openCodeV2ToolOutput(item.State.Content, item.State.Output)), maxEntryBytes)
+			activity.Truncated = activity.Truncated || outputTruncated
 			activity.Error = item.State.Status == "error" || openCodeV2ErrorSet(item.State.Error) ||
 				openCodeExitFailed(item.State.Metadata)
 			if activity.Error {
@@ -654,6 +643,18 @@ func parseOpenCodeV2Content(entry *Entry, items []json.RawMessage) bool {
 		}
 	}
 	return corrupt
+}
+
+func newOpenCodeToolActivity(id, name string, input, raw []byte) ToolActivity {
+	inputText := string(input)
+	if inputText == "null" {
+		inputText = ""
+	}
+	tool := newToolActivity(id, name, inputText)
+	if !tool.Truncated && editInputFor(agentkind.OpenCode, tool.Name) != (editInput{}) {
+		tool.ambiguousEditInput = !validEditToolJSON(raw)
+	}
+	return tool
 }
 
 // openCodeExitFailed reports whether a tool's state.metadata records a

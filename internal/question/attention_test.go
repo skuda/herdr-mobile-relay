@@ -41,6 +41,29 @@ const claudeBoxedApprovalView = `
 Esc to cancel · Enter to confirm
 `
 
+const claudeDashedCommandApprovalView = `
+❯ Use the Bash tool to run exactly: touch /tmp/rex-e2e-claude.txt . Then reply
+  with the single word: done
+⏺ Creating the requested empty file in /tmp
+  ⎿  $ touch /tmp/rex-e2e-claude.txt
+
+────────────────────────────────────────────────────────────────────────────────
+ Bash command
+ Tip: auto mode handles these prompts for you — choose "switch to auto mode"
+ below
+ Create the requested empty file in /tmp
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ touch /tmp/rex-e2e-claude.txt
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and always allow access to /tmp from this project
+   3. Yes, and switch to auto mode · auto mode handles these prompts for you
+   4. No
+
+ Esc to cancel · Tab to amend
+`
+
 const claudePermissionView = `
 Claude needs your permission to use Bash.
 $ npm test
@@ -150,6 +173,36 @@ func TestClassifyLiveApprovalsByAgent(t *testing.T) {
 				t.Fatalf("classification = %+v, want approval options %#v", got, test.want)
 			}
 		})
+	}
+}
+
+func TestClassifyClaudeDashedCommandApproval(t *testing.T) {
+	got, live := ClassifyLive(claudeDashedCommandApprovalView, "claude")
+	want := []string{
+		"Yes", "Yes, and always allow access to /tmp from this project",
+		"Yes, and switch to auto mode · auto mode handles these prompts for you", "No",
+	}
+	if !live || got.Kind != AttentionApproval || got.Command != "touch /tmp/rex-e2e-claude.txt" || !reflect.DeepEqual(got.Options, want) {
+		t.Fatalf("classification = %+v, live = %v; want the command between the dashed rules", got, live)
+	}
+	if strings.Contains(got.Prompt, "╌") {
+		t.Fatalf("prompt = %q, want no dashed rules", got.Prompt)
+	}
+}
+
+func TestClaudeApprovalToolMarkerBlink(t *testing.T) {
+	screen := strings.TrimSpace(claudeDashedCommandApprovalView) + " · ctrl+x r to report unwanted prompt"
+	got := Classify(screen, "claude")
+	hidden := Classify(strings.Replace(screen, "⏺ ", "  ", 1), "claude")
+	if got.Kind != AttentionApproval || got.Command != "touch /tmp/rex-e2e-claude.txt" {
+		t.Fatalf("classification = %+v", got)
+	}
+	if hidden.Kind != got.Kind || hidden.Prompt != got.Prompt || hidden.Command != got.Command ||
+		!reflect.DeepEqual(hidden.Options, got.Options) || ApprovalFingerprint(hidden) != ApprovalFingerprint(got) {
+		t.Fatalf("blinking tool marker changed approval: visible=%+v hidden=%+v", got, hidden)
+	}
+	if !strings.Contains(got.Prompt, "Creating the requested empty file in /tmp") {
+		t.Fatalf("prompt lost the tool description: %q", got.Prompt)
 	}
 }
 
@@ -501,10 +554,6 @@ func TestClassifyUnknownAgentsWithoutFabricatedControls(t *testing.T) {
 		if got.Kind != AttentionUnknown || len(got.Options) != 0 || got.Interaction != nil {
 			t.Fatalf("unknown-agent classification = %+v", got)
 		}
-	}
-	_, _, options := ApprovalDetails("")
-	if len(options) != 0 {
-		t.Fatalf("empty pane fabricated approval options: %#v", options)
 	}
 }
 
@@ -955,11 +1004,8 @@ func TestClassifyCapturedOpenCodeQuestionLayouts(t *testing.T) {
 			content := attentionFixture(t, test.fixture)
 			if !LayoutHint(content) {
 				lines := strings.Split(content, "\n")
-				var cleaned []string
-				for _, line := range lines[len(lines)-min(8, len(lines)):] {
-					cleaned = append(cleaned, cleanOpenCodeLine(line))
-				}
-				t.Fatalf("layout hint missing; cleaned tail = %#v", cleaned)
+				tail := lines[len(lines)-min(8, len(lines)):]
+				t.Fatalf("layout hint missing; raw tail = %q", tail)
 			}
 			got := Classify(content, "opencode")
 			if got.Kind != AttentionQuestion || got.Interaction == nil || len(got.Options) != 0 {
@@ -1129,6 +1175,16 @@ func TestClassifyCapturedClaudeQuestionLayouts(t *testing.T) {
 			firstDescription: "1. Which activities would you like to include on your week-end trip: " +
 				"Sightseeing, Relaxation, Sport haha!!",
 		},
+		{
+			name:             "named session with task panel",
+			fixture:          "claude-named-session-task-panel.ansi",
+			kind:             "single_select",
+			question:         "Capture for the relay fix: which answer should this test pick? Please answer at the laptop.",
+			submitLabel:      "Submit",
+			options:          []string{"First choice", "Second choice"},
+			selected:         []bool{false, false},
+			firstDescription: "Pick this one to finish the capture.",
+		},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
@@ -1177,12 +1233,29 @@ func TestCapturedClaudeControlsFollowedByNewPromptAreChat(t *testing.T) {
 	for _, fixture := range []string{
 		"claude-single-approval.ansi",
 		"claude-plan-submit-answers.ansi",
+		"claude-named-session-task-panel.ansi",
 	} {
 		content := attentionFixture(t, fixture) +
 			"\n\n⏺ The request was handled.\n✻ Worked for 1s\n\n❯\n"
 		got := Classify(content, "claude")
 		if got.Kind != AttentionChat || len(got.Options) != 0 || got.Interaction != nil {
 			t.Fatalf("%s classification = %+v", fixture, got)
+		}
+	}
+}
+
+func TestClassifyClaudeQuestionWithTaskPanelOverflowLine(t *testing.T) {
+	fixture := attentionFixture(t, "claude-named-session-task-panel.ansi")
+	withoutOverflow := fixture[:strings.LastIndex(fixture, "\n")]
+	for _, overflow := range []string{
+		"… +16 pending, 124 completed",
+		"… +5 completed",
+		"… +1 in progress",
+		"… +2 in progress, 16 pending, 124 completed",
+	} {
+		got := Classify(withoutOverflow+"\n   "+overflow, "claude")
+		if got.Kind != AttentionQuestion || got.Interaction == nil {
+			t.Fatalf("%q classification = %+v", overflow, got)
 		}
 	}
 }
@@ -1369,6 +1442,117 @@ func attentionFixture(t *testing.T, name string) string {
 	return string(content)
 }
 
+func TestOMPAskParsesWithStatusBarBelowModal(t *testing.T) {
+	frame := attentionFixture(t, "omp-ask-status-below.ansi")
+	if !LayoutHint(frame) {
+		t.Fatal("live omp ask with status bar below the modal was rejected")
+	}
+	interaction := Parse(frame, "omp")
+	if interaction == nil || interaction.Kind != "single_select" ||
+		interaction.Question != "Relay test 3: do you see this card on the phone?" ||
+		len(interaction.Options) != 3 ||
+		interaction.Options[0].Label != "Yes" ||
+		interaction.Options[2].Label != "Partially" ||
+		interaction.Other.Label != "Other (type your own)" {
+		t.Fatalf("interaction = %+v", interaction)
+	}
+	if Classify(frame, "omp").Kind != AttentionQuestion {
+		t.Fatal("classification was not a question")
+	}
+	// Extra lines below the closing border must not hide the question.
+	interaction2 := Parse(frame+"\n⠙ 19s · ◉ max · $0.03\nsome-extension: doing things\n", "omp")
+	if interaction2 == nil || interaction2.Question != "Relay test 3: do you see this card on the phone?" {
+		t.Fatalf("arbitrary content below the border broke parsing: %+v", interaction2)
+	}
+	if Classify(frame+"\n⠙ 19s · ◉ max · $0.03\nsome-extension: doing things\n", "omp").Kind != AttentionQuestion {
+		t.Fatal("arbitrary content below the border broke classification")
+	}
+}
+
+func TestOMPAskFooterMustSitInsideAskBox(t *testing.T) {
+	// Answered Ask boxes remain above plan approvals. The plan-review footer
+	// must not make an answered box look like a live question.
+	lines := strings.Split(attentionFixture(t, "omp-ask-status-below.ansi"), "\n")
+	if len(lines) < 34 {
+		t.Fatalf("fixture has %d lines, want at least 34", len(lines))
+	}
+	frame := strings.Join(lines[:33], "\n") + "\n" +
+		attentionFixture(t, "omp-plan-approval.ansi")
+	if LayoutHint(frame) {
+		t.Fatal("plan approval with an answered ask box above it was treated as a live question")
+	}
+	if got := Classify(frame, "omp"); got.Kind != AttentionApproval {
+		t.Fatalf("classification = %+v, want approval", got)
+	}
+	// Answered Ask boxes in scrollback have no footer and are not live dialogs.
+	if LayoutHint(strings.Join(lines[:33], "\n")) {
+		t.Fatal("scrollback with only answered ask boxes was treated as live")
+	}
+}
+
+func TestOMPAskFootersAcrossQuestionStyles(t *testing.T) {
+	frame := attentionFixture(t, "omp-ask-status-below.ansi")
+	live := "⏎ select · n note · ↑/↓ move · ⎋ cancel · Alt+H hide"
+	for _, tc := range []struct{ name, footer string }{
+		{"multiple choice", "␣ toggle · ⏎ submit · ↑/↓ move · ⎋ cancel · Alt+H hide"},
+		{"multiple questions", "␣ toggle · ⏎ next · ↑/↓ move · ⎋ cancel · Alt+H hide"},
+		{"answer review", "⏎ submit · ↑/↓ scroll · ⎋ cancel · Alt+H hide"},
+		{"nerd font enter icon", "\U000F0311 select · n note · ↑/↓ move · ⎋ cancel · Alt+H hide"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			variant := strings.Replace(frame, live, tc.footer, 1)
+			if variant == frame {
+				t.Fatalf("footer line not found in fixture: %q", live)
+			}
+			if !LayoutHint(variant) {
+				t.Fatalf("%s footer was not detected", tc.name)
+			}
+			if Parse(variant, "omp") == nil {
+				t.Fatalf("frame with %s footer did not parse", tc.name)
+			}
+		})
+	}
+}
+
+func TestOMPStockAskParsesWithoutExtensions(t *testing.T) {
+	// Stock omp 18.17 shows the ask call above the live dialog, with blank lines below.
+	frame := attentionFixture(t, "omp-ask-stock.ansi")
+	if !LayoutHint(frame) {
+		t.Fatal("stock omp ask frame was rejected")
+	}
+	interaction := Parse(frame, "omp")
+	if interaction == nil || interaction.Kind != "single_select" ||
+		interaction.Question != "Stock capture: does the relay parse this?" ||
+		len(interaction.Options) != 3 ||
+		interaction.Options[0].Label != "Yes" ||
+		interaction.Other.Label != "Other (type your own)" {
+		t.Fatalf("interaction = %+v", interaction)
+	}
+	if Classify(frame, "omp").Kind != AttentionQuestion {
+		t.Fatal("classification was not a question")
+	}
+}
+
+func TestOMPAnsweredAskAboveIdleInputIsNotQuestion(t *testing.T) {
+	// An answered Ask box can stay on screen above omp's empty input box.
+	rule := strings.Repeat("─", 80)
+	lines := strings.Split(attentionFixture(t, "omp-ask-stock.ansi"), "\n")
+	if len(lines) < 41 {
+		t.Fatalf("fixture has %d lines, want at least 41", len(lines))
+	}
+	frame := strings.Join(lines[:41], "\n") +
+		"\n\n Answer received: Yes\n\n" + rule + "\n > \n" + rule + "\n 3%/1M\n"
+	if LayoutHint(frame) {
+		t.Fatal("answered ask box above the idle input was treated as live")
+	}
+	if got := Parse(frame, "omp"); got != nil {
+		t.Fatalf("interaction = %+v, want nil", got)
+	}
+	if Classify(frame, "omp").Kind == AttentionQuestion {
+		t.Fatal("classification was a question")
+	}
+}
+
 func TestApprovalFingerprintIgnoresPaneChangesOutsideDialog(t *testing.T) {
 	snapshot := attentionFixture(t, "omp-tool-approval.ansi")
 	first := Classify(snapshot+"\nStatus: 10%/272K\n", "omp")
@@ -1446,5 +1630,43 @@ func TestApprovalFingerprintBindsPromptCommandAndOrderedOptions(t *testing.T) {
 	precomputed.ApprovalIdentity = strings.Repeat("f", 64)
 	if got := ApprovalFingerprint(precomputed); got != precomputed.ApprovalIdentity {
 		t.Fatalf("precomputed fingerprint = %q", got)
+	}
+}
+
+func TestClassifyOMPStaleToolBoxAbovePlanReview(t *testing.T) {
+	got := Classify(ompToolApprovalView+ompPlanApprovalView, "omp")
+	wantOptions := []string{
+		"Approve and execute",
+		"Approve and compact context",
+		"Approve and keep context (~59k / 1m)",
+		"Refine plan",
+	}
+	if got.Kind != AttentionApproval || got.ApprovalFocus != 0 || !reflect.DeepEqual(got.Options, wantOptions) ||
+		got.Command != "↑↓ scroll · ⇧ faster · pgup/pgdn · g/G ends · a annotate …" {
+		t.Fatalf("classification = %+v, want the plan review menu as approval", got)
+	}
+	if !strings.HasPrefix(got.approvalSource, "╭─ Allow tool: bash") || strings.Contains(got.approvalSource, "Plan Review") {
+		t.Fatalf("approval source = %q, want the stale tool box", got.approvalSource)
+	}
+	const wantFingerprint = "55c3bbce6b3f78b32af8358100f22c1ca66895bc290ad4f3da533e355f8acca1"
+	if fingerprint := ApprovalFingerprint(got); fingerprint != wantFingerprint {
+		t.Fatalf("fingerprint = %q, want %q", fingerprint, wantFingerprint)
+	}
+}
+
+func BenchmarkClassifyApproval(b *testing.B) {
+	for _, pane := range []struct{ name, agent, text string }{
+		{"codex", "codex", codexApprovalView},
+		{"omp tool", "omp", ompToolApprovalView},
+		{"hermes", "hermes", hermesApprovalView},
+	} {
+		b.Run(pane.name, func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				if got := Classify(pane.text, pane.agent); got.Kind != AttentionApproval {
+					b.Fatalf("classification = %+v, want approval", got)
+				}
+			}
+		})
 	}
 }

@@ -97,7 +97,9 @@ import { appScriptPattern, appStylePattern, releaseEntryPath } from './release-r
 // updates, with 32 B for build drift.
 // Raised by 37 B for keeping Resize Session within the pane's own size (issue #271).
 // Raised by 159 B for the names-only workspace inspector on reader devices, with 32 B for build drift.
-const limit = 177 * 1024 + 1324;
+// Raised by 296 B (264 B measured against v0.29.3, plus 32 B for build drift) for anchor-checked
+// row shifts that also detect prepended history, and wrapping at the leased width during a resize.
+const limit = 177 * 1024 + 1620;
 const root = resolve(process.argv[2] || 'dist');
 const assetNames = await readdir(join(root, 'assets'));
 const appScript = assetNames.find((name) => appScriptPattern.test(name));

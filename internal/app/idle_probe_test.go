@@ -616,8 +616,13 @@ func TestIdleProbeSkipsBackgroundAndPhoneHistory(t *testing.T) {
 			close(release)
 			for range 3 {
 				publishInventoryForTest(t, s)
-				s.scheduleActiveHistoryCaptures(t.Context())
-				s.classifyPaneResponse(coordinator.PaneReadRequest{PaneID: a.PaneID, Lines: 100}, map[string]any{"content": frame})
+				s.captureHistoryTick(time.Now())
+				current, _ := s.state.Agent(a.PaneID)
+				_, _ = s.executeHistoryRead(t.Context(), coordinator.PaneCaptureRequest{PaneID: a.PaneID, Agent: current,
+					Generation: s.state.Generation(a.PaneID), ContentRevision: s.state.ContentRevision(a.PaneID), Format: "ansi", Lines: 100},
+					func(context.Context, coordinator.PaneCaptureRequest) (herdr.PaneRead, error) {
+						return herdr.PaneRead{Content: []byte(frame)}, nil
+					})
 			}
 			s.historyTasks.Stop()
 			if reads := backend.called("ReadPane "); len(reads) != 1 {

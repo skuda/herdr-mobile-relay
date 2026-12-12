@@ -5,25 +5,21 @@ import (
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
-	"strings"
 
-	"github.com/0cv/herdr-mobile-relay/internal/coordinator"
-	"github.com/0cv/herdr-mobile-relay/internal/history"
-	"github.com/0cv/herdr-mobile-relay/internal/noecho"
 	"github.com/0cv/herdr-mobile-relay/internal/panesize"
 	"github.com/0cv/herdr-mobile-relay/internal/protocol"
-	"github.com/0cv/herdr-mobile-relay/internal/question"
 	"github.com/0cv/herdr-mobile-relay/internal/transport"
 )
 
 func (s *Server) handleReadPane(ctx context.Context, client *transport.ClientConn, inbound protocol.Inbound) {
 	request := s.paneReadRequest(client, inbound)
 	s.stopPaneWatch(client.ID(), inbound.PaneID)
-	resp := s.preparePaneResponse(request, s.dispatcher.HandleReadPane(ctx, request))
+	resp := s.readPaneResponse(ctx, request)
 	resp["request_id"] = inbound.RequestID
 	if inbound.Target != nil {
 		resp["target"] = *inbound.Target
 	}
+	resp = fitPaneContentResponse(resp)
 	if unchanged := unchangedPaneResponse(inbound.ContentFingerprint, resp); unchanged != nil {
 		s.hub.Send(client, unchanged)
 		return
@@ -73,85 +69,6 @@ func (s *Server) currentPaneRevision(ctx context.Context, paneID string) (int64,
 		}
 	}
 	return 0, fmt.Errorf("pane %q was not found", paneID)
-}
-
-// preparePaneResponse annotates a pane frame with everything the phone needs
-// to decide what it may offer the operator. The no-echo flag is computed last,
-// on the content the phone will actually render, so full reads, deltas and the
-// history-merged frames all agree on the tail.
-func (s *Server) preparePaneResponse(request coordinator.PaneReadRequest, response map[string]any) map[string]any {
-	response = s.classifyPaneResponse(request, response)
-	content, ok := successfulPaneContent(response)
-	if !ok {
-		return response
-	}
-	prompt, secret := noecho.Match(content)
-	response["no_echo"] = secret
-	if secret {
-		response["no_echo_prompt"] = prompt
-	}
-	return response
-}
-
-func (s *Server) classifyPaneResponse(request coordinator.PaneReadRequest, response map[string]any) map[string]any {
-	content, ok := successfulPaneContent(response)
-	if !ok {
-		return response
-	}
-	paneID := request.PaneID
-	agent, _ := s.state.Agent(paneID)
-	agentName := ""
-	if agent != nil {
-		agentName = agent.Agent
-	}
-	classification := question.Classify(content, agentName)
-	liveDialog := false
-	if agent != nil && (agent.ProbeGoverned() || agent.StrictAttention) {
-		live, _ := question.ClassifyLive(content, agentName)
-		identity := coordinator.LiveIdentity(live)
-		liveDialog = identity != ""
-		if agent.StrictAttention && !agent.ProbePending && liveDialog && identity == agent.LiveIdentity && live.Kind == agent.AttentionKind {
-			classification = classificationFromAgent(agent)
-		} else if liveDialog || classification.Kind == question.AttentionQuestion || classification.Kind == question.AttentionApproval {
-			classification = unknownPaneClassification()
-		}
-	}
-	response["attention_kind"] = classification.Kind
-	response["prompt"] = classification.Prompt
-	response["command"] = classification.Command
-	response["options"] = classification.Options
-	response["interaction"] = classification.Interaction
-	if interaction := classification.Interaction; interaction != nil {
-		if text := strings.TrimSpace(interaction.Other.Text); text != "" {
-			s.state.RecordCustomAnswer(paneID, interaction.Question, text)
-		}
-		question.FillCustomAnswers(interaction, s.state.CustomAnswers(paneID))
-	}
-	if viewportOnly, _ := response["viewport_only"].(bool); viewportOnly &&
-		s.paneSizeM != nil && s.paneSizeM.ResizedWithin(paneID, paneResizeSettleWindow) {
-		// The agent re-renders its transcript after a size change and can
-		// push a redrawn block into the scrollback for a while; the app must
-		// not commit rows from frames read inside this window as history.
-		response["resize_settling"] = true
-	}
-	if liveDialog || classification.Interaction != nil || !isClaudeLike(agentName) ||
-		agent != nil && (agent.ProbePending || agent.ScreenAttention == coordinator.ScreenWaiting) {
-		return response
-	}
-	if viewportOnly, _ := response["viewport_only"].(bool); viewportOnly {
-		return response
-	}
-	historyLimit := request.Lines
-	if historyLimit < 1 {
-		historyLimit = 1
-	} else if historyLimit > history.MaxLines {
-		historyLimit = history.MaxLines
-	}
-	herdrTruncated, _ := response["truncated"].(bool)
-	merged, historyTruncated := s.historyM.MergeLimited(paneID, content, historyLimit)
-	response["content"] = merged
-	response["truncated"] = herdrTruncated || historyTruncated
-	return response
 }
 
 func successfulPaneContent(response map[string]any) (string, bool) {

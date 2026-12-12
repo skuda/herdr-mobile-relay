@@ -198,6 +198,10 @@ func NewClient(bin, socketPath string) *Client {
 	return client
 }
 
+type PaneScroll struct {
+	MaxOffsetFromBottom *int `json:"max_offset_from_bottom,omitempty"`
+}
+
 type Pane struct {
 	ID             string       `json:"pane_id"`
 	TerminalID     string       `json:"terminal_id"`
@@ -214,13 +218,9 @@ type Pane struct {
 	StateChangeSeq int64        `json:"state_change_seq"`
 	TerminalTurn   *int64       `json:"-"`
 	DesktopSeen    *int64       `json:"-"`
-	Scroll         PaneScroll   `json:"scroll"`
+	Scroll         *PaneScroll  `json:"scroll"`
 	ForegroundCwd  string       `json:"foreground_cwd"`
 	Session        AgentSession `json:"agent_session"`
-}
-
-type PaneScroll struct {
-	MaxOffsetFromBottom int `json:"max_offset_from_bottom"`
 }
 
 type AgentSession struct {

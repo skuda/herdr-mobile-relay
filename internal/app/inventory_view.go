@@ -158,7 +158,7 @@ func (s *Server) publishCurrentInventory(ctx context.Context) error {
 	}
 	if runAgentSideEffects {
 		s.reconcileRecoveredPush(ctx)
-		s.syncHistoryPanes(sideEffectAgents)
+		s.syncHistoryPanes()
 		active := make(map[string]bool, len(sideEffectAgents))
 		for _, agent := range sideEffectAgents {
 			active[agent.PaneID] = true

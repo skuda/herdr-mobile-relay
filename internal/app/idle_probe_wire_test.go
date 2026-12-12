@@ -153,7 +153,7 @@ func TestProbeGovernedPaneFramesRequireMatchingCommittedControls(t *testing.T) {
 				}
 			}
 			classify := func(value string) *question.Interaction {
-				res := s.classifyPaneResponse(coordinator.PaneReadRequest{PaneID: agent.PaneID, Lines: 100}, map[string]any{"content": value, "viewport_only": false})
+				res, _ := s.classifyRawPane(agent.PaneID, value, "ansi")
 				interaction, _ := res["interaction"].(*question.Interaction)
 				return interaction
 			}

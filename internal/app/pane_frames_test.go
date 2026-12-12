@@ -1,13 +1,14 @@
 package app
 
 import (
+	"context"
 	"testing"
 
 	"github.com/0cv/herdr-mobile-relay/internal/coordinator"
 	"github.com/0cv/herdr-mobile-relay/internal/protocol"
 )
 
-func TestPreparePaneResponsePreservesHistoryForViewportOnlyRead(t *testing.T) {
+func TestReadPaneResponsePreservesHistoryForUnknownViewportOnlyRead(t *testing.T) {
 	s := testServerWithCacheDir(t.TempDir())
 	s.state.CommitInventory([]*coordinator.AgentState{{
 		PaneID: "pane-1", Agent: "claude", Status: "idle",
@@ -20,10 +21,10 @@ func TestPreparePaneResponsePreservesHistoryForViewportOnlyRead(t *testing.T) {
 		"content": "current 1\ncurrent 2", "format": "ansi",
 		"truncated": false, "viewport_only": true,
 	}
-	s.preparePaneResponse(
-		coordinator.PaneReadRequest{PaneID: "pane-1", Lines: 100, Columns: 59},
-		response,
-	)
+	s.syncHistoryPanes()
+	raw := response["content"].(string)
+	installPaneReadFixture(t, s, func(context.Context) (string, error) { return raw, nil })
+	response = s.readPaneResponse(context.Background(), coordinator.PaneReadRequest{PaneID: "pane-1", Lines: 100, Format: "ansi", Columns: 59})
 
 	if response["content"] != "current 1\ncurrent 2" {
 		t.Fatalf("resized content = %q, want clean current viewport", response["content"])

@@ -81,18 +81,18 @@ type SessionSnapshot struct {
 }
 
 type SnapshotPane struct {
-	ID            string     `json:"pane_id"`
-	TerminalID    string     `json:"terminal_id"`
-	WorkspaceID   string     `json:"workspace_id"`
-	TabID         string     `json:"tab_id"`
-	Focused       bool       `json:"focused"`
-	Cwd           string     `json:"cwd"`
-	ForegroundCwd string     `json:"foreground_cwd"`
-	Label         string     `json:"label"`
-	Agent         string     `json:"agent"`
-	Status        string     `json:"agent_status"`
-	Revision      int        `json:"revision"`
-	Scroll        PaneScroll `json:"scroll"`
+	ID            string      `json:"pane_id"`
+	TerminalID    string      `json:"terminal_id"`
+	WorkspaceID   string      `json:"workspace_id"`
+	TabID         string      `json:"tab_id"`
+	Focused       bool        `json:"focused"`
+	Cwd           string      `json:"cwd"`
+	ForegroundCwd string      `json:"foreground_cwd"`
+	Label         string      `json:"label"`
+	Agent         string      `json:"agent"`
+	Status        string      `json:"agent_status"`
+	Revision      int         `json:"revision"`
+	Scroll        *PaneScroll `json:"scroll"`
 }
 
 type TopologySnapshot struct {

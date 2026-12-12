@@ -132,6 +132,8 @@ type Server struct {
 	inventoryPublicationObserver func(string)
 	// Optional test hook between history loading and tuple revalidation.
 	conversationHistoryReadObserver func()
+	historyReadFinishedObserver     func(historyReadToken)
+	historyAdmissionObserver        func(historyReadToken, history.SnapshotAdmission)
 
 	conversationLiveMu  sync.Mutex
 	conversationFeeds   map[string]*conversationFeed
@@ -140,17 +142,35 @@ type Server struct {
 	paneWatchMu sync.Mutex
 	paneWatches map[string]*paneWatch
 
-	historyCaptureMu  sync.Mutex
-	historyInflight   map[string]bool
-	historyLast       map[string]time.Time
-	historyActive     map[string]bool
-	historyReconciled bool
-	pushReconcileMu   sync.Mutex
-	pushReconciled    bool
-	pushTestMu        sync.Mutex
-	pushTestLast      map[string]time.Time
-	transitionTasks   *lifecycleTasks
-	historyTasks      *lifecycleTasks
+	// Lock order: historyCaptureMu -> historyPendingMu. Admission and discard
+	// hold historyCaptureMu; pending bookkeeping does not perform file I/O.
+	historyCaptureMu         sync.Mutex
+	historyPendingMu         sync.Mutex
+	historyPendingActive     map[string]historyIdentity
+	historyPendingClosed     bool
+	historyInflight          map[string]bool
+	historyLast              map[string]time.Time
+	historyActive            map[string]historyIdentity
+	historyOtherTerminals    map[string]string
+	historySequence          uint64
+	historyArchived          map[string]uint64
+	historyPending           map[string]*pendingHistoryCapture
+	historyStatusRevision    map[string]int64
+	historyRequestSequence   uint64
+	historyAcknowledgements  uint64
+	historyClosed            bool
+	lifecycleDrainTimeout    time.Duration
+	historyNow               func() time.Time
+	historyCounters          map[string]*historyMinuteCounters
+	persistenceTasks         *lifecycleTasks
+	historyInventoryRevision int64
+	historyReconciled        bool
+	pushReconcileMu          sync.Mutex
+	pushReconciled           bool
+	pushTestMu               sync.Mutex
+	pushTestLast             map[string]time.Time
+	transitionTasks          *lifecycleTasks
+	historyTasks             *lifecycleTasks
 }
 
 func newBackend(cfg *config.Config) backend.Backend {
@@ -290,8 +310,10 @@ func New(cfg *config.Config, version, revision string, logger *slog.Logger) *Ser
 		inventoryView:       cloneStringMap(initialInventory.Status),
 		historyInflight:     make(map[string]bool),
 		historyLast:         make(map[string]time.Time),
-		historyActive:       make(map[string]bool),
-		pushTestLast:        make(map[string]time.Time),
+		historyActive:       make(map[string]historyIdentity),
+		historyArchived:     make(map[string]uint64),
+		historyPending:      make(map[string]*pendingHistoryCapture), historyStatusRevision: make(map[string]int64), historyNow: time.Now,
+		pushTestLast: make(map[string]time.Time),
 	}
 }
 
@@ -363,7 +385,24 @@ func (s *Server) Run(ctx context.Context) error {
 	ctx = runCtx
 	s.transitionTasks = newLifecycleTasks(ctx)
 	s.historyTasks = newLifecycleTasks(ctx)
-	defer s.drainLifecycleWork()
+	s.persistenceTasks = newLifecycleTasks(ctx)
+	s.persistenceTasks.Start(func(ctx context.Context) {
+		s.historyM.RunPersistenceWithReport(ctx, func(err error) {
+			if err == nil {
+				s.logger.Info("pane history persistence recovered")
+				return
+			}
+			s.recordSafeError("pane history persistence failed", err)
+			s.logger.Warn("pane history persistence failed", "error", err)
+		})
+	})
+	s.state.SetOnStatusTransition(s.enqueueHistoryTransition)
+	lifecycleDrained := false
+	defer func() {
+		if !lifecycleDrained {
+			_ = s.drainLifecycleWork()
+		}
+	}()
 	if s.uploadM != nil {
 		defer s.uploadM.Close()
 	}
@@ -601,7 +640,10 @@ func (s *Server) Run(ctx context.Context) error {
 		_ = s.udp.Close()
 	}
 	bg.Wait()
-	s.drainLifecycleWork()
+	lifecycleDrained = true
+	if err := s.drainLifecycleWork(); runErr == nil && err != nil {
+		runErr = fmt.Errorf("lifecycle shutdown: %w", err)
+	}
 	if s.dispatcher != nil {
 		dispatcherCloseCtx, cancelDispatcher := context.WithTimeout(context.Background(), 5*time.Second)
 		if err := s.dispatcher.Close(dispatcherCloseCtx); runErr == nil && err != nil {
@@ -618,11 +660,52 @@ func (s *Server) Run(ctx context.Context) error {
 	return runErr
 }
 
-func (s *Server) drainLifecycleWork() {
+func (s *Server) drainLifecycleWork() error {
+	s.historyCaptureMu.Lock()
+	s.historyClosed = true
+	s.historyPendingMu.Lock()
+	s.historyPendingClosed = true
+	s.historyPendingMu.Unlock()
+	s.historyCaptureMu.Unlock()
 	s.state.SetOnTransition(nil)
-	s.transitionTasks.Stop()
-	s.historyTasks.Stop()
-	s.historyM.SaveAll()
+	s.state.SetOnStatusTransition(nil)
+	timeout := s.lifecycleDrainTimeout
+	if timeout <= 0 {
+		timeout = 5 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	var failures []error
+	groups := []struct {
+		name  string
+		tasks *lifecycleTasks
+	}{
+		{"transition", s.transitionTasks},
+		{"history capture", s.historyTasks},
+		{"history persistence", s.persistenceTasks},
+	}
+	for _, group := range groups {
+		if group.tasks != nil {
+			group.tasks.cancelWork()
+		}
+	}
+	for _, group := range groups {
+		if group.tasks == nil {
+			continue
+		}
+		if err := group.tasks.StopContext(ctx); err != nil {
+			failures = append(failures, fmt.Errorf("unfinished %s work: %w", group.name, err))
+		}
+	}
+	if err := s.historyM.SaveAll(); err != nil {
+		s.recordSafeError("final pane history save failed", err)
+		s.logger.Warn("final pane history save failed", "error", err)
+	}
+	err := errors.Join(failures...)
+	if err != nil {
+		s.logger.Warn("lifecycle work did not drain at shutdown", "error", err)
+	}
+	return err
 }
 
 func (s *Server) pruneUploads(ctx context.Context) {

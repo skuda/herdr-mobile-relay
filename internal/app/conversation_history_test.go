@@ -411,7 +411,7 @@ func TestBackgroundClaudeHistoryCaptureDoesNotRequirePhoneRead(t *testing.T) {
 	s.state.CommitInventory([]*coordinator.AgentState{{
 		PaneID: "pane-1", Agent: "Claude Code", Status: "working",
 	}}, s.state.RevisionCounter())
-	s.syncHistoryPanes(s.state.Snapshot())
+	s.syncHistoryPanes()
 
 	s.scheduleHistoryCapture(context.Background(), "pane-1")
 	deadline := time.Now().Add(5 * time.Second)
@@ -432,11 +432,12 @@ func TestRemovedPaneHistoryIsDiscarded(t *testing.T) {
 	s := New(cfg, "0.9.0", "abc123", slog.New(slog.NewTextHandler(io.Discard, nil)))
 	s.historyM.Merge("pane-1", "one\ntwo\nthree\nfour\nfive\nsix\nseven")
 	s.historyCaptureMu.Lock()
-	s.historyActive["pane-1"] = true
+	s.historyActive["pane-1"] = historyIdentity{}
 	s.historyLast["pane-1"] = time.Now()
 	s.historyCaptureMu.Unlock()
 
-	s.syncHistoryPanes(nil)
+	s.state.CommitInventory(nil, s.state.RevisionCounter())
+	s.syncHistoryPanes()
 
 	s.historyCaptureMu.Lock()
 	_, active := s.historyActive["pane-1"]
@@ -465,11 +466,12 @@ func TestFirstInventoryReconcilesHistoryFromEarlierProcess(t *testing.T) {
 	earlier.historyM.SaveAll()
 
 	restarted := New(cfg, "0.9.0", "abc123", slog.New(slog.NewTextHandler(io.Discard, nil)))
-	restarted.syncHistoryPanes([]*coordinator.AgentState{{
+	restarted.state.CommitInventory([]*coordinator.AgentState{{
 		PaneID: "active-pane",
 		Agent:  "Claude Code",
 		Status: "working",
-	}})
+	}}, restarted.state.RevisionCounter())
+	restarted.syncHistoryPanes()
 
 	files, err := filepath.Glob(filepath.Join(cfg.CacheDir, "claude-history", "*.json"))
 	if err != nil {

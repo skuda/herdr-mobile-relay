@@ -952,10 +952,15 @@ func (d *Dispatcher) HandleClearActivities(
 }
 
 func (d *Dispatcher) HandleReadPane(ctx context.Context, request PaneReadRequest) map[string]any {
+	response, _ := d.HandleReadPaneWithOptions(ctx, request, PaneReadOptions{})
+	return response
+}
+
+func (d *Dispatcher) HandleReadPaneWithOptions(ctx context.Context, request PaneReadRequest, options PaneReadOptions) (map[string]any, PaneReadCapture) {
 	if request.Acknowledge && request.PaneID != "" {
 		d.handleAcknowledge(request.RequestID, request.PaneID)
 	}
-	return d.panes.read(ctx, request)
+	return d.panes.read(ctx, request, options)
 }
 
 func (d *Dispatcher) HandleProbePane(ctx context.Context, request PaneReadRequest) map[string]any {

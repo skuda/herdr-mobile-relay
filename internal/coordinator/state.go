@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/0cv/herdr-mobile-relay/internal/agentkind"
 	"github.com/0cv/herdr-mobile-relay/internal/herdr"
 	"github.com/0cv/herdr-mobile-relay/internal/protocol"
 	"github.com/0cv/herdr-mobile-relay/internal/question"
@@ -67,6 +68,7 @@ type AgentState struct {
 	PaneRevision                 int                    `json:"-"`
 	StateRevision                int64                  `json:"pane_revision,omitempty"`
 	ScrollMaxOffset              int                    `json:"-"`
+	ScrollMetricsKnown           bool                   `json:"-"`
 	ForegroundCwd                string                 `json:"-"`
 
 	terminalTurn *int64
@@ -83,6 +85,7 @@ type paneRecord struct {
 	revision         int64
 	contentRev       int64
 	attentionRev     int64
+	scrollMetricsRev int64
 	completion       completionState
 	sessionDiscovery *sessionDiscovery
 }
@@ -98,6 +101,36 @@ type completionState struct {
 	ackDone       bool
 	finishedNotif bool
 	completionRev int64
+}
+
+func (a *AgentState) UsesNoScrollbackHistory() bool {
+	if a == nil || !a.ScrollMetricsKnown || a.ScrollMaxOffset != 0 {
+		return false
+	}
+	return IsClaudeLike(a.Agent)
+}
+
+func IsClaudeLike(agent string) bool {
+	kind := agentkind.Of(agent)
+	return kind == agentkind.Claude || kind == agentkind.Qoder
+}
+
+func sameScrollTerminal(paneID, terminalID, previousTerminalID string) bool {
+	return paneID != "" && terminalID != "" && terminalID == previousTerminalID
+}
+
+type StatusTransition struct {
+	PaneID     string
+	TerminalID string
+	Generation int64
+	OldStatus  string
+	NewStatus  string
+	Revision   int64
+}
+
+type statusDelivery struct {
+	event    StatusTransition
+	observer func(StatusTransition)
 }
 
 type TransitionCallback func(paneID, agent, project, status string, revision int64)
@@ -118,6 +151,8 @@ type State struct {
 	lastSuccessAt      time.Time
 	logger             *slog.Logger
 	onTransition       TransitionCallback
+	onStatusTransition func(StatusTransition)
+	pendingStatus      []statusDelivery
 	idleProbeEnabled   bool
 	onInventory        func([]*AgentState)
 	notifyMu           sync.Mutex
@@ -146,9 +181,11 @@ type PollToken struct {
 // workspaces, and readiness are captured while holding the same State lock so
 // callers never publish a tuple assembled from different commits.
 type InventorySnapshot struct {
-	Status     map[string]any
-	Agents     []*AgentState
-	Workspaces []herdr.Workspace
+	Revision    int64
+	Established bool
+	Status      map[string]any
+	Agents      []*AgentState
+	Workspaces  []herdr.Workspace
 }
 
 func NewState(logger *slog.Logger) *State {
@@ -215,10 +252,40 @@ func (s *State) SetOnTransition(fn TransitionCallback) {
 	s.onTransition = fn
 }
 
+func (s *State) SetOnStatusTransition(observer func(StatusTransition)) {
+	s.mu.Lock()
+	s.onStatusTransition = observer
+	s.mu.Unlock()
+}
+
+func (s *State) queueStatusLocked(agent *AgentState, previous string) {
+	if s.onStatusTransition == nil || previous == agent.Status {
+		return
+	}
+	s.pendingStatus = append(s.pendingStatus, statusDelivery{observer: s.onStatusTransition, event: StatusTransition{
+		PaneID: agent.PaneID, TerminalID: agent.TerminalID, Generation: s.generation[agent.PaneID],
+		OldStatus: previous, NewStatus: agent.Status, Revision: s.revCounter,
+	}})
+}
+
+func (s *State) takeStatusLocked() []statusDelivery {
+	pending := s.pendingStatus
+	s.pendingStatus = nil
+	return pending
+}
+
+func deliverStatus(pending []statusDelivery) {
+	for _, delivery := range pending {
+		delivery.observer(delivery.event)
+	}
+}
+
 var attentionStatuses = map[string]bool{
 	"working": true,
 	"blocked": true,
 }
+
+func IsAttentionStatus(status string) bool { return attentionStatuses[status] }
 
 var doneStatuses = map[string]bool{
 	"done":      true,
@@ -313,6 +380,7 @@ func (s *State) InventorySnapshot() InventorySnapshot {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return InventorySnapshot{
+		Revision: s.revCounter, Established: !s.lastSuccessAt.IsZero(),
 		Status:     s.inventoryStatusLocked(),
 		Agents:     s.snapshotLocked(),
 		Workspaces: cloneWorkspaces(s.workspaces),
@@ -473,7 +541,9 @@ func (s *State) MarkTopologyChanged() {
 func (s *State) CommitInventory(agents []*AgentState, baseRev int64) {
 	s.mu.Lock()
 	s.commitInventoryLocked(agents, baseRev, false)
+	pending := s.takeStatusLocked()
 	s.mu.Unlock()
+	deliverStatus(pending)
 	s.notifyInventory()
 }
 
@@ -528,10 +598,27 @@ func (s *State) commitTopology(
 	if workspaceChanged {
 		s.topologyGen++
 	}
-	s.commitInventoryLocked(agents, baseRev, topologyOnly)
+	s.commitInventoryLocked(s.withPolledScrollLocked(agents), baseRev, topologyOnly)
+	pending := s.takeStatusLocked()
 	s.mu.Unlock()
+	deliverStatus(pending)
 	s.notifyInventory()
 	return workspaceChanged
+}
+
+// withPolledScrollLocked makes event commits keep the last polled scroll
+// metrics of the same terminal.
+func (s *State) withPolledScrollLocked(agents []*AgentState) []*AgentState {
+	out := make([]*AgentState, len(agents))
+	for index, incoming := range agents {
+		cp := *incoming
+		cp.ScrollMetricsKnown, cp.ScrollMaxOffset = false, 0
+		if rec := s.panes[cp.PaneID]; rec != nil && sameScrollTerminal(cp.PaneID, cp.TerminalID, rec.agent.TerminalID) {
+			cp.ScrollMetricsKnown, cp.ScrollMaxOffset = rec.agent.ScrollMetricsKnown, rec.agent.ScrollMaxOffset
+		}
+		out[index] = &cp
+	}
+	return out
 }
 
 // CommitPoll validates its token and commits both inventories while holding one
@@ -550,7 +637,9 @@ func (s *State) CommitPoll(
 	}
 	workspaceChanged = s.commitWorkspacesLocked(workspaces)
 	s.commitInventoryLocked(agents, token.BaseRevision, false)
+	pending := s.takeStatusLocked()
 	s.mu.Unlock()
+	deliverStatus(pending)
 	s.notifyInventory()
 	return workspaceChanged, true
 }
@@ -669,7 +758,8 @@ func (s *State) commitInventoryLocked(agents []*AgentState, baseRev int64, topol
 			}
 		} else if existing.Status == cp.Status && existing.Name == cp.Name && existing.Cwd == cp.Cwd && existing.Agent == cp.Agent &&
 			existing.ActivitySeq == cp.ActivitySeq &&
-			existing.PaneRevision == cp.PaneRevision && existing.ScrollMaxOffset == cp.ScrollMaxOffset && existing.ForegroundCwd == cp.ForegroundCwd {
+			existing.PaneRevision == cp.PaneRevision && existing.ScrollMaxOffset == cp.ScrollMaxOffset &&
+			existing.ScrollMetricsKnown == cp.ScrollMetricsKnown && existing.ForegroundCwd == cp.ForegroundCwd {
 			cp.UpdatedAt = existing.UpdatedAt
 		} else {
 			cp.UpdatedAt = time.Now().UnixMilli()
@@ -683,6 +773,9 @@ func (s *State) commitInventoryLocked(agents []*AgentState, baseRev int64, topol
 		s.applyBlockedCycleLocked(&cp, existing)
 		attentionChanged := !blockedDetailsEqual(existing, &cp)
 
+		if !exists || existing.UsesNoScrollbackHistory() != cp.UsesNoScrollbackHistory() {
+			rec.scrollMetricsRev = s.revCounter
+		}
 		if !exists || existing.Status != cp.Status || existing.Name != cp.Name || existing.Cwd != cp.Cwd ||
 			existing.Agent != cp.Agent || existing.ActivitySeq != cp.ActivitySeq ||
 			(cp.ProbeEnabled && (existing.PaneRevision != cp.PaneRevision || existing.ScreenAttention != cp.ScreenAttention)) || attentionChanged {
@@ -700,6 +793,7 @@ func (s *State) commitInventoryLocked(agents []*AgentState, baseRev int64, topol
 		}
 		rec.revision = s.revCounter
 		rec.agent = &cp
+		s.queueStatusLocked(&cp, prev)
 		s.registerTransition(incoming.PaneID, prev, cp.Status, previousAttention)
 		if !exists && (doneStatuses[cp.Status] || cp.Status == "idle") {
 			if cp.LastActiveAt > cp.LastSeenAt {
@@ -781,7 +875,11 @@ func (s *State) CommitEventForSession(
 	updatedAt int64,
 ) bool {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	defer func() {
+		pending := s.takeStatusLocked()
+		s.mu.Unlock()
+		deliverStatus(pending)
+	}()
 
 	rec := s.panes[paneID]
 	if rec == nil {
@@ -835,6 +933,7 @@ func (s *State) CommitEventForSession(
 		rec.attentionRev++
 	}
 	rec.agent = a
+	s.queueStatusLocked(a, prev)
 	observedAt := updatedAt
 	if observedAt <= 0 {
 		observedAt = a.LastActiveAt
@@ -1343,6 +1442,15 @@ func (s *State) ContentRevision(paneID string) int64 {
 	defer s.mu.RUnlock()
 	if rec := s.panes[paneID]; rec != nil {
 		return rec.contentRev
+	}
+	return 0
+}
+
+func (s *State) ScrollMetricsRevision(paneID string) int64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if rec := s.panes[paneID]; rec != nil {
+		return rec.scrollMetricsRev
 	}
 	return 0
 }

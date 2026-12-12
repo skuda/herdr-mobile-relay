@@ -3,10 +3,8 @@ package panesize
 import (
 	"context"
 	"path/filepath"
-	"strconv"
 	"strings"
 
-	"github.com/0cv/herdr-mobile-relay/internal/childenv"
 	"github.com/0cv/herdr-mobile-relay/internal/herdr"
 )
 
@@ -42,24 +40,15 @@ type TTYResolver interface {
 	TTYPath(ctx context.Context, pid int) (string, error)
 }
 
+type processTTYResolver interface {
+	ttyIdentity(ctx context.Context, pid int) (path string, startTime uint64, rdev uint64, err error)
+}
+
 // Provider is the fresh Herdr lookup surface. Each call must reach the
 // running server: identity checks never reuse an earlier answer.
 type Provider interface {
 	PaneGet(ctx context.Context, paneID string) (*herdr.Pane, error)
 	PaneProcessInfoFresh(ctx context.Context, paneID string) (*herdr.PaneProcessInfo, error)
-}
-
-type psTTYResolver struct{}
-
-func (psTTYResolver) TTYPath(ctx context.Context, pid int) (string, error) {
-	if pid <= 0 {
-		return "", ErrTTYUnavailable
-	}
-	output, err := childenv.CommandContext(ctx, "ps", "-o", "tty=", "-p", strconv.Itoa(pid)).Output()
-	if err != nil {
-		return "", ErrTTYUnavailable
-	}
-	return ttyPath(output)
 }
 
 // ttyPath turns `ps -o tty=` output ("pts/7" on Linux, "ttys003" on macOS)

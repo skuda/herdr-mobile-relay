@@ -1163,7 +1163,7 @@ func TestStatusClockOnlyPublicationSkipsAgentSideEffects(t *testing.T) {
 		t.Fatalf("committed clock = %d, want %d", got, startedAt)
 	}
 	s.historyCaptureMu.Lock()
-	scheduled := len(s.historyLast) > 0
+	scheduled := len(s.historyLast) > 0 || len(s.historyInflight) > 0
 	s.historyCaptureMu.Unlock()
 	if reads := e.backend.called("ReadPane"); scheduled || s.pushReconciled || len(reads) > 0 {
 		t.Fatalf("time-only publication scheduled history=%t, reconciled push=%t, reads=%v", scheduled, s.pushReconciled, reads)
@@ -1178,7 +1178,8 @@ func TestStatusClockOnlyPublicationSkipsAgentSideEffects(t *testing.T) {
 	s.state.CommitInventory([]*coordinator.AgentState{pane, capture}, s.state.RevisionCounter())
 	publishInventoryForTest(t, s)
 	s.historyCaptureMu.Lock()
-	scheduled = !s.historyLast[capture.PaneID].IsZero()
+	// The capture task records its time when it runs, after the inflight mark.
+	scheduled = s.historyInflight[capture.PaneID] || !s.historyLast[capture.PaneID].IsZero()
 	s.historyCaptureMu.Unlock()
 	if !scheduled || !s.pushReconciled {
 		t.Fatalf("ordinary inventory change scheduled history=%t, reconciled push=%t", scheduled, s.pushReconciled)

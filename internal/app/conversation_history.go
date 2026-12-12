@@ -22,16 +22,9 @@ func (s *Server) captureHistoryLoop(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
-			s.scheduleActiveHistoryCaptures(ctx)
-		}
-	}
-}
-
-func (s *Server) scheduleActiveHistoryCaptures(ctx context.Context) {
-	for _, agent := range s.state.Snapshot() {
-		if historyCaptureEligible(agent) {
-			s.scheduleHistoryCapture(ctx, agent.PaneID)
+		case now := <-ticker.C:
+			s.captureHistoryTick(now)
+			s.flushHistoryCounters(now)
 		}
 	}
 }
@@ -41,22 +34,17 @@ func historyCaptureEligible(agent *coordinator.AgentState) bool {
 }
 
 func (s *Server) scheduleHistoryCapture(ctx context.Context, paneID string) {
-	agent, _ := s.state.Agent(paneID)
-	if s.historyTasks == nil || !historyCaptureEligible(agent) {
+	if s.historyTasks == nil {
 		return
 	}
-	target := agent.TargetRef()
-	currentTargetEligible := func() bool {
-		current, _ := s.state.Agent(paneID)
-		return historyCaptureEligible(current) && current.TargetRef() == target
-	}
 	s.historyCaptureMu.Lock()
-	if s.historyInflight[paneID] || time.Since(s.historyLast[paneID]) < history.CaptureInterval {
+	scheduledAt := s.historyNow()
+	minimumInterval := history.CaptureInterval - history.CaptureInterval/4
+	if s.historyClosed || s.historyInflight[paneID] || scheduledAt.Sub(s.historyLast[paneID]) < minimumInterval {
 		s.historyCaptureMu.Unlock()
 		return
 	}
 	s.historyInflight[paneID] = true
-	s.historyLast[paneID] = time.Now()
 	s.historyCaptureMu.Unlock()
 
 	started := s.historyTasks.Start(func(taskCtx context.Context) {
@@ -65,22 +53,14 @@ func (s *Server) scheduleHistoryCapture(ctx context.Context, paneID string) {
 			delete(s.historyInflight, paneID)
 			s.historyCaptureMu.Unlock()
 		}()
-		if !currentTargetEligible() {
-			return
-		}
-		readCtx, cancel := context.WithTimeout(taskCtx, 3*time.Second)
-		defer cancel()
-		read, err := s.herdrC.ReadPane(readCtx, paneID, history.MaxLines, "ansi")
-		content := read.Content
-		if err != nil || len(content) == 0 || historyDialog(string(content), agent.Agent, agent.ProbeEnabled) {
+		if s.historyCaptureDeferred(paneID) {
 			return
 		}
 		s.historyCaptureMu.Lock()
-		defer s.historyCaptureMu.Unlock()
-		if !s.historyActive[paneID] || !currentTargetEligible() {
-			return
-		}
-		s.historyM.Merge(paneID, string(content))
+		s.historyLast[paneID] = scheduledAt
+		s.historyCaptureMu.Unlock()
+		s.syncHistoryPanes()
+		_, _ = s.captureTerminalHistory(taskCtx, paneID)
 	})
 	if started {
 		return
@@ -90,30 +70,88 @@ func (s *Server) scheduleHistoryCapture(ctx context.Context, paneID string) {
 	s.historyCaptureMu.Unlock()
 }
 
-func (s *Server) syncHistoryPanes(agents []*coordinator.AgentState) {
-	active := make(map[string]bool, len(agents))
+func (s *Server) syncHistoryPanes() {
+	s.syncHistorySnapshot(s.state.InventorySnapshot())
+}
+
+func (s *Server) syncHistorySnapshot(snapshot coordinator.InventorySnapshot) {
+	if !snapshot.Established {
+		return
+	}
+	agents := snapshot.Agents
+	active := make(map[string]historyIdentity, len(agents))
+	otherTerminals := make(map[string]string)
 	for _, agent := range agents {
 		if isClaudeLike(agent.Agent) {
-			active[agent.PaneID] = true
+			active[agent.PaneID] = historyIdentity{terminalID: agent.TerminalID, generation: agent.Generation}
+		} else {
+			otherTerminals[agent.PaneID] = agent.TerminalID
 		}
 	}
-
+	forgotten := make(map[string]string)
 	s.historyCaptureMu.Lock()
-	defer s.historyCaptureMu.Unlock()
+	if snapshot.Revision < s.historyInventoryRevision {
+		s.historyCaptureMu.Unlock()
+		return
+	}
+	s.historyInventoryRevision = snapshot.Revision
 	if !s.historyReconciled {
-		s.historyM.Reconcile(active)
+		present := make(map[string]bool, len(active))
+		for paneID := range active {
+			present[paneID] = true
+		}
+		s.historyM.Reconcile(present)
 		s.historyReconciled = true
 	}
-	for paneID := range s.historyActive {
-		if active[paneID] {
+	for paneID, previous := range s.historyOtherTerminals {
+		current, exists := otherTerminals[paneID]
+		if identity, claudeLike := active[paneID]; claudeLike {
+			current, exists = identity.terminalID, true
+		}
+		if !exists || current != previous {
+			forgotten[paneID] = previous
+		}
+	}
+	s.historyOtherTerminals = otherTerminals
+	for paneID, previous := range s.historyActive {
+		current, exists := active[paneID]
+		if exists && (previous.terminalID == "" || current.terminalID == "" || previous.terminalID == current.terminalID) {
 			continue
 		}
 		delete(s.historyActive, paneID)
 		delete(s.historyLast, paneID)
+		delete(s.historyArchived, paneID)
+		delete(s.historyCounters, paneID)
 		s.historyM.Discard(paneID)
+		forgotten[paneID] = previous.terminalID
 	}
-	for paneID := range active {
-		s.historyActive[paneID] = true
+	for paneID, identity := range active {
+		s.historyActive[paneID] = identity
+	}
+	s.historyPendingMu.Lock()
+	s.historyPendingActive = active
+	for paneID, revision := range s.historyStatusRevision {
+		if _, exists := active[paneID]; !exists && revision <= snapshot.Revision {
+			delete(s.historyStatusRevision, paneID)
+		}
+	}
+	for paneID, pending := range s.historyPending {
+		if pending.revision > snapshot.Revision {
+			continue
+		}
+		identity, exists := active[paneID]
+		if !exists || identity.terminalID != pending.identity.terminalID {
+			delete(s.historyPending, paneID)
+		} else {
+			pending.identity = identity
+		}
+	}
+	s.historyPendingMu.Unlock()
+	s.historyCaptureMu.Unlock()
+	if sizer := s.historySizer(); sizer != nil {
+		for paneID, terminalID := range forgotten {
+			sizer.ForgetHistoryPane(paneID, terminalID)
+		}
 	}
 }
 
@@ -191,7 +229,6 @@ func historyDialog(content, agent string, strict bool) bool {
 }
 
 func (s *Server) captureFinishedPane(ctx context.Context, paneID, agent, cwd, sessionID string, project conversation.ProjectContext) string {
-	before, _ := s.state.Agent(paneID)
 	if conversation.IsKimi(agent) {
 		current, exists := s.state.Agent(paneID)
 		if !exists || current.Agent != agent || current.SessionID != sessionID || current.Cwd != cwd || s.conversationM == nil {
@@ -211,21 +248,10 @@ func (s *Server) captureFinishedPane(ctx context.Context, paneID, agent, cwd, se
 	if response := s.latestConversationResponse(agent, sessionID, project); response != "" {
 		return response
 	}
-	readCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-	defer cancel()
-	read, err := s.herdrC.ReadPane(readCtx, paneID, history.MaxLines, "ansi")
-	content := read.Content
-	if err != nil || len(content) == 0 {
+	s.syncHistoryPanes()
+	completionContent, err := s.captureTerminalHistory(ctx, paneID)
+	if err != nil || completionContent == "" {
 		return ""
-	}
-	raw := string(content)
-	completionContent := raw
-	if isClaudeLike(agent) && !historyDialog(raw, agent, s.cfg.IdleQuestionProbe) {
-		after, _ := s.state.Agent(paneID)
-		if before == nil && after == nil || before != nil && after != nil && before.TargetRef() == after.TargetRef() &&
-			!after.ProbePending && after.ScreenAttention != coordinator.ScreenWaiting {
-			completionContent = s.historyM.Merge(paneID, raw)
-		}
 	}
 	if response := question.LatestCompletedResponse(completionContent); response != "" {
 		return response

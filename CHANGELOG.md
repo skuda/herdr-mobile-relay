@@ -58,12 +58,22 @@ project follows [Semantic Versioning](https://semver.org/).
 - Correct the phone app's leased-width height estimates and contextual prepend
   anchors for short or blank rows. These frontend corrections require the new
   app build.
-- Read Claude and Qoder session titles from the transcript lines added since
-  the previous refresh instead of decoding the transcript from its start each
-  time the one-minute title cache expires.
-  A transcript that is replaced or shortened, or whose already read first or
-  last 4 KiB change, is read again from the start. A line longer than 1 MiB no
-  longer ends the title search.
+
+## [0.29.4] - 2026-12-11
+
+### Fixed
+
+- The phone no longer shows an **App error** banner, such as "Relay
+  confirmation timed out", when the list of paired devices does not arrive
+  after the phone connects. Reading a long reply aloud no longer shows it
+  either when the next part fails after you stop the reading. If the next
+  part fails while the previous part plays, the reading stops with its usual
+  error when it gets there, and a reading that fails no longer leaves the
+  computer preparing a part that will never play.
+- The relay no longer reads Claude Code and Qoder transcripts from their
+  start every minute to refresh session titles. With long sessions open, this
+  could keep most of a CPU core busy while no phone was connected. A title
+  after a line longer than 1 MiB is no longer missed.
 
 ## [0.29.3] - 2026-12-10
 
@@ -2307,7 +2317,8 @@ Version 0.22.5 was withdrawn; this release skips its version and asset generatio
 - Release pane-size leases when their WebSocket owner disappears, preventing a
   laptop terminal from remaining narrowed.
 
-[Unreleased]: https://github.com/0cv/herdr-mobile-relay/compare/v0.29.3...HEAD
+[Unreleased]: https://github.com/0cv/herdr-mobile-relay/compare/v0.29.4...HEAD
+[0.29.4]: https://github.com/0cv/herdr-mobile-relay/compare/v0.29.3...v0.29.4
 [0.29.3]: https://github.com/0cv/herdr-mobile-relay/compare/v0.29.2...v0.29.3
 [0.29.2]: https://github.com/0cv/herdr-mobile-relay/compare/v0.29.1...v0.29.2
 [0.29.1]: https://github.com/0cv/herdr-mobile-relay/compare/v0.29.0...v0.29.1

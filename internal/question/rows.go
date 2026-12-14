@@ -1,7 +1,6 @@
 package question
 
 import (
-	"regexp"
 	"strconv"
 	"strings"
 
@@ -19,18 +18,13 @@ type optionRow struct {
 
 type rowScan struct {
 	checkboxes   bool
-	checkbox     *regexp.Regexp // replaces checkboxPattern when set
 	restartAtOne bool
 	endRunOnGap  bool
 }
 
-func matchRow(line string, scan rowScan) (optionRow, bool) {
-	if scan.checkboxes {
-		pattern := checkboxPattern
-		if scan.checkbox != nil {
-			pattern = scan.checkbox
-		}
-		if match := pattern.FindStringSubmatch(line); match != nil {
+func matchRow(line string, checkboxes bool) (optionRow, bool) {
+	if checkboxes {
+		if match := checkboxPattern.FindStringSubmatch(line); match != nil {
 			number, _ := strconv.Atoi(match[2])
 			return optionRow{
 				focus:    match[1] != "",
@@ -61,7 +55,7 @@ func scanRows(lines []string, from, to int, scan rowScan) [][]optionRow {
 		expected = 1
 	}
 	for index := from; index < to; index++ {
-		row, ok := matchRow(lines[index], scan)
+		row, ok := matchRow(lines[index], scan.checkboxes)
 		if !ok {
 			continue
 		}

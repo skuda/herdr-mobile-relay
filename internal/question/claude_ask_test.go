@@ -291,6 +291,45 @@ func TestClaudeAskReviewWrappedAnswer(t *testing.T) {
 	}
 }
 
+// An option named "Next" above options that read as checkboxes is no Submit
+// row of the older form.
+func TestClaudeOlderFormNextOption(t *testing.T) {
+	frame := attentionFixture(t, "claude-single-question.ansi")
+	frame = testfixture.ReplaceRow(t, frame, "❯ 1. Text/Markdown note", "❯ 1. Next")
+	frame = testfixture.ReplaceRow(t, frame, "2. Code file", "  2. [x] Code file")
+	frame = testfixture.ReplaceRow(t, frame, "3. Config/data file", "  3. [x] Config/data file")
+	want := []string{"Next", "[x] Code file", "[x] Config/data file", "Something else"}
+	for name, classify := range map[string]func() *Interaction{
+		"Classify":     func() *Interaction { return Classify(frame, "claude").Interaction },
+		"ClassifyLive": func() *Interaction { live, _ := ClassifyLive(frame, "claude"); return live.Interaction },
+	} {
+		got := classify()
+		if got == nil || got.Kind != "single_select" {
+			t.Fatalf("%s = %+v, want a single choice", name, got)
+		}
+		var labels []string
+		for _, option := range got.Options {
+			labels = append(labels, option.Label)
+		}
+		if !reflect.DeepEqual(labels, want) {
+			t.Fatalf("%s labels = %q, want %q", name, labels, want)
+		}
+	}
+}
+
+// A review page whose summary does not parse is not read as a choice with
+// Cancel as typed text.
+func TestClaudeAskReviewUnreadableSummary(t *testing.T) {
+	frame := testfixture.ReplaceRow(t, attentionFixture(t, "claude-ask-review.ansi"),
+		"Language:  Python", "  ⚠ Some questions have no answer")
+	if got := Classify(frame, "claude"); got.Kind == AttentionQuestion {
+		t.Fatalf("Classify = %+v", got.Interaction)
+	}
+	if got, reliable := ClassifyLive(frame, "claude"); !reliable || got.Kind != "" {
+		t.Fatalf("ClassifyLive = %+v (reliable=%t)", got.Interaction, reliable)
+	}
+}
+
 // An Ask line above an older form does not turn the end of its wrapped hint
 // row into the newer form.
 func TestClaudeAskHeaderAboveOlderForm(t *testing.T) {

@@ -10,7 +10,7 @@ import (
 
 var (
 	edgePattern      = regexp.MustCompile(`^[│|]\s*|\s*[│|]$`)
-	checkboxPattern  = regexp.MustCompile(`^\s*([❯›]?)\s*(\d+)\.\s*\[([^\]]*)\]\s*(.*?)\s*$`)
+	checkboxPattern  = regexp.MustCompile(`^\s*([❯›]?)\s*(\d+)\.\s*\[([^\]])\]\s*(.*?)\s*$`)
 	menuPattern      = regexp.MustCompile(`^\s*([❯›]?)\s*(\d+)\.\s+(.*?)\s*$`)
 	submitPattern    = regexp.MustCompile(`(?i)^\s*([❯›]?)\s*(?:\d+\.\s*)?(submit|next)\s*$`)
 	chatPattern      = regexp.MustCompile(`(?i)^\s*([❯›]?)\s*(?:\d+\.\s*)?chat about this\s*$`)
@@ -129,10 +129,7 @@ func layoutHint(p *pane) bool {
 			continue
 		}
 		// A named Claude session ends its input rule with the name, and its task panel follows.
-		if claudeSessionTail(line) {
-			continue
-		}
-		if line != "" && strings.Trim(line, "─━═_—│| ") != "" {
+		if !claudeTrailingChrome(line) {
 			return false
 		}
 	}

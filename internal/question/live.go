@@ -143,11 +143,7 @@ func footerMatching(lines []string, match func(string) bool) (int, string) {
 // claudeApprovalFooter matches the older approval key hints and the lowercase
 // row of Claude Code 2.1.346, which starts with "tab to amend".
 func claudeApprovalFooter(candidate string) bool {
-	if candidate == claudeApprovalHint {
-		return true
-	}
-	parts := strings.Split(strings.ToLower(candidate), " · ")
-	return len(parts) >= 2 && parts[0] == "tab to amend" && parts[len(parts)-1] == "esc to cancel"
+	return candidate == claudeApprovalHint || claudeHintRow(candidate, "tab to amend")
 }
 
 func liveClaude(p *pane, agent string) Classification {

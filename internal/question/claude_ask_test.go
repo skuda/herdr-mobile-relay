@@ -350,7 +350,8 @@ func TestClaudeAskHeaderAboveOlderForm(t *testing.T) {
 	}
 }
 
-// Labels in brackets keep all three rows of a Qoder single choice question.
+// Qoder options labelled [Go], [C] and [JS] are not read as a single choice
+// that skips a row.
 func TestBracketLabelsKeepQoderRows(t *testing.T) {
 	screen := strings.Join([]string{"Asking User", "", "Which language?", "", "❯ 1. [Go] Go", "  2. [C] C",
 		"  3. [JS] JavaScript", "  4. Type Something", "", "↑↓ navigate · Enter select · Esc back"}, "\n")
@@ -359,14 +360,32 @@ func TestBracketLabelsKeepQoderRows(t *testing.T) {
 	}
 }
 
-// A Bash command of an earlier turn at the top of the screen is not the
-// command of the current approval.
+// A Bash command above the turn's duration line, with or without a rule above
+// it, is not the command of the current approval.
 func TestClaudeApprovalIgnoresEarlierBashCommand(t *testing.T) {
-	screen := strings.Join([]string{"Bash command", "", "  pwd", "", "Do you want to proceed?", "✻ Worked for 1s",
-		strings.Repeat("─", 40), " Create file", " notes.md", "", " Do you want to create notes.md?",
-		" ❯ 1. Yes", "   2. No", "", "Esc to cancel · Tab to amend"}, "\n")
-	if got := Classify(screen, "claude"); got.Command == "pwd" {
-		t.Fatalf("Classify = %+v", got)
+	earlier := []string{"Bash command", "", "  pwd", "", "Do you want to proceed?", "✻ Worked for 1s"}
+	current := []string{strings.Repeat("─", 40), " Create file", " notes.md", "", " Do you want to create notes.md?",
+		" ❯ 1. Yes", "   2. No", "", "Esc to cancel · Tab to amend"}
+	for _, top := range [][]string{earlier, append([]string{strings.Repeat("─", 40)}, earlier...)} {
+		got := Classify(strings.Join(append(top, current...), "\n"), "claude")
+		if got.Kind != AttentionApproval || got.Command != "Do you want to create notes.md?" {
+			t.Fatalf("Classify = %+v", got)
+		}
+	}
+}
+
+// A numbered line inside an answer of the older review page stays part of
+// that answer.
+func TestClaudeReviewNumberedAnswerLine(t *testing.T) {
+	frame := strings.Replace(attentionFixture(t, "claude-wrapped-review.ansi"), "flexible weekend\x1b[0m\r\n",
+		"flexible weekend\x1b[0m\r\n  2. Cancel\r\n   keep this detail\r\n", 1)
+	got := Classify(frame, "claude").Interaction
+	if got == nil {
+		t.Fatal("Classify = nil")
+	}
+	summary := got.Options[0].Summary
+	if want := "No single goal — flexible weekend 2. Cancel keep this detail"; len(summary) != 4 || summary[3].Answer != want {
+		t.Fatalf("summary = %+v", summary)
 	}
 }
 
@@ -384,7 +403,8 @@ func TestClaudeAskReviewButtonsAsOptions(t *testing.T) {
 		"❯ 1. Submit answers", "  2. Cancel", "  3. Type something else", "",
 		"↑/↓ to navigate · enter to select · esc to cancel"}, "\n")
 	got := Classify(screen, "claude").Interaction
-	if got == nil || got.Kind != "single_select" || len(got.Options) != 2 || got.Options[1].Label != "Cancel" {
+	if got == nil || got.Kind != "single_select" || got.Question != "What should the form do?" || got.Other.Hidden ||
+		len(got.Options) != 2 || got.Options[1].Label != "Cancel" {
 		t.Fatalf("Classify = %+v", got)
 	}
 }

@@ -368,7 +368,7 @@ func parseClaudeReview(p *pane, lines []string) *Interaction {
 		return nil
 	}
 
-	options, marked, _ := claudeReviewOptions(lines, reviewIndex+1, len(lines))
+	options, marked, first := claudeReviewOptions(lines, reviewIndex+1, len(lines))
 	if options == nil {
 		return nil
 	}
@@ -380,7 +380,7 @@ func parseClaudeReview(p *pane, lines []string) *Interaction {
 	var summary []SummaryEntry
 	prompt := ""
 	answerOpen := false
-	for _, line := range lines[reviewIndex+1:] {
+	for _, line := range lines[reviewIndex+1 : first] {
 		trimmed := strings.TrimSpace(line)
 		switch {
 		case strings.HasPrefix(trimmed, "●"):
@@ -394,7 +394,7 @@ func parseClaudeReview(p *pane, lines []string) *Interaction {
 			summary = append(summary, SummaryEntry{Question: strings.TrimSuffix(prompt, "?"), Answer: answer})
 			prompt = ""
 			answerOpen = true
-		case trimmed == "" || claudeReviewPattern.MatchString(line):
+		case trimmed == "":
 			prompt = ""
 			answerOpen = false
 		case prompt != "":

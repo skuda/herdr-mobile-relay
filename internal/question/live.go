@@ -123,16 +123,31 @@ func claudeLiveEnd(lines []string) int {
 }
 
 func knownFooter(lines []string, hints []string) (int, string) {
+	return footerMatching(lines, func(candidate string) bool { return slices.Contains(hints, candidate) })
+}
+
+// footerMatching finds a key hint row at the end of lines, wrapped onto at most three lines.
+func footerMatching(lines []string, match func(string) bool) (int, string) {
 	for n := 1; n <= 3 && n <= len(lines); n++ {
 		i := len(lines) - n
 		if lines[i] == "" {
 			break
 		}
-		if candidate := strings.Join(lines[i:], " "); slices.Contains(hints, candidate) {
+		if candidate := strings.Join(lines[i:], " "); match(candidate) {
 			return i, candidate
 		}
 	}
 	return -1, ""
+}
+
+// claudeApprovalFooter matches the older approval key hints and the lowercase
+// row of Claude Code 2.1.346, which starts with "tab to amend".
+func claudeApprovalFooter(candidate string) bool {
+	if candidate == claudeApprovalHint {
+		return true
+	}
+	parts := strings.Split(strings.ToLower(candidate), " · ")
+	return len(parts) >= 2 && parts[0] == "tab to amend" && parts[len(parts)-1] == "esc to cancel"
 }
 
 func liveClaude(p *pane, agent string) Classification {
@@ -140,6 +155,14 @@ func liveClaude(p *pane, agent string) Classification {
 	end := claudeLiveEnd(lines)
 	if end == 0 {
 		return Classification{}
+	}
+	// The end of an older wrapped hint row also reads as the new one, so only
+	// an Ask header settles the form.
+	if footer, hint := footerMatching(lines[:end], claudeAskFooter); footer > 0 {
+		header := lastLineMatching(lines[:footer], claudeAskHeaderPattern)
+		if header > 0 && pureRule.MatchString(lines[header-1]) {
+			return liveSpan(p, header, footer, hint, agent, AttentionQuestion)
+		}
 	}
 	if footer, hint := knownFooter(lines[:end], claudeQuestionHints); footer > 0 {
 		chat := beforeBlanks(lines, footer) - 1
@@ -151,7 +174,7 @@ func liveClaude(p *pane, agent string) Classification {
 			return liveSpan(p, start, footer, hint, agent, AttentionQuestion)
 		}
 	}
-	if footer, hint := knownFooter(lines[:end], []string{claudeApprovalHint}); footer > 0 {
+	if footer, hint := footerMatching(lines[:end], claudeApprovalFooter); footer > 0 {
 		menu := latestApprovalMenu(p.indented()[:footer])
 		if len(menu) >= 2 && menu[len(menu)-1].line == beforeBlanks(lines, footer)-1 {
 			first := menu[0].line

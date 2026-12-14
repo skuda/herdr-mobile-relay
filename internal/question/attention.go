@@ -141,6 +141,13 @@ func Classify(text, agent string) Classification {
 					for i := len(lines) - 1; i > 0; i-- {
 						if lines[i] == "Bash command" && pureRule.MatchString(lines[i-1]) {
 							commandLines = lines[i+1:]
+							// Wrapped menu rows and a named session's rule follow the question.
+							for end, line := range commandLines {
+								if strings.EqualFold(line, "Do you want to proceed?") {
+									commandLines = commandLines[:end]
+									break
+								}
+							}
 							break
 						}
 					}
@@ -665,6 +672,9 @@ func newerOutputAfterMenu(lines []string, lastMenuLine int, kind string) bool {
 			continue
 		}
 		if kind == agentkind.Qoder && qoderApprovalTailLine(line) {
+			continue
+		}
+		if kind == agentkind.Claude && claudeSessionTail(strings.TrimSpace(line)) {
 			continue
 		}
 		return true

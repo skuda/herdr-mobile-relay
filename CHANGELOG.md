@@ -42,6 +42,11 @@ project follows [Semantic Versioning](https://semver.org/).
 - **Copy** works again with recent Codex versions.
 - **Copy** no longer adds `/copy` to a prompt you've typed in Claude Code,
   Codex, Kimi or Qoder. It asks you to finish or clear the prompt first.
+- The phone shows Claude Code questions again. Claude Code 2.1.339 changed
+  their layout, and the relay stopped recognizing single and multiple choice
+  questions, forms with several questions and their review page, also when
+  Herdr shows the agent as idle or done. Permission prompts in a named Claude
+  session (`--name` or `/rename`) now show their options too.
 
 ## [0.29.4] - 2026-12-11
 

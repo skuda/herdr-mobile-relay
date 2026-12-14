@@ -153,7 +153,7 @@ func liveClaude(p *pane, agent string) Classification {
 		return Classification{}
 	}
 	// The probe also needs the rule above the Ask header on the screen.
-	if header, footer, hint := claudeAskControls(lines[:end]); header > 0 {
+	if header, footer, hint := claudeAskForm(lines[:end]); header > 0 {
 		return liveSpan(p, header, footer, hint, agent, AttentionQuestion)
 	}
 	if footer, hint := knownFooter(lines[:end], claudeQuestionHints); footer > 0 {
@@ -174,7 +174,8 @@ func liveClaude(p *pane, agent string) Classification {
 			if header >= 0 && approvalHeader(agentkind.Claude, lines[header]) {
 				start := lastLineMatching(lines[:header], pureRule)
 				if start >= 0 {
-					return liveSpan(p, start+1, footer, hint, agent, AttentionApproval)
+					// Classify finds "Bash command" below the dialog's opening rule.
+					return liveSpan(p, start, footer, hint, agent, AttentionApproval)
 				}
 			}
 		}

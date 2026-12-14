@@ -349,3 +349,42 @@ func TestClaudeAskHeaderAboveOlderForm(t *testing.T) {
 		t.Fatalf("ClassifyLive = %+v (reliable=%t), want %+v", live.Interaction, reliable, wantLive.Interaction)
 	}
 }
+
+// Labels in brackets keep all three rows of a Qoder single choice question.
+func TestBracketLabelsKeepQoderRows(t *testing.T) {
+	screen := strings.Join([]string{"Asking User", "", "Which language?", "", "❯ 1. [Go] Go", "  2. [C] C",
+		"  3. [JS] JavaScript", "  4. Type Something", "", "↑↓ navigate · Enter select · Esc back"}, "\n")
+	if got := Classify(screen, "qoder").Interaction; got != nil && len(got.Options) != 3 {
+		t.Fatalf("Classify = %+v, want no question or all three options", got.Options)
+	}
+}
+
+// A Bash command of an earlier turn at the top of the screen is not the
+// command of the current approval.
+func TestClaudeApprovalIgnoresEarlierBashCommand(t *testing.T) {
+	screen := strings.Join([]string{"Bash command", "", "  pwd", "", "Do you want to proceed?", "✻ Worked for 1s",
+		strings.Repeat("─", 40), " Create file", " notes.md", "", " Do you want to create notes.md?",
+		" ❯ 1. Yes", "   2. No", "", "Esc to cancel · Tab to amend"}, "\n")
+	if got := Classify(screen, "claude"); got.Command == "pwd" {
+		t.Fatalf("Classify = %+v", got)
+	}
+}
+
+// A line of output below a form is read as the form having ended.
+func TestClaudeAskLiveOutputBelowForm(t *testing.T) {
+	frame := attentionFixture(t, "claude-ask-single-question.ansi") + "\n✔ Deployment complete"
+	if got, reliable := ClassifyLive(frame, "claude"); !reliable || got.Kind != "" {
+		t.Fatalf("ClassifyLive = %+v (reliable=%t)", got.Interaction, reliable)
+	}
+}
+
+// Options named like the review buttons in a normal question stay options.
+func TestClaudeAskReviewButtonsAsOptions(t *testing.T) {
+	screen := strings.Join([]string{strings.Repeat("─", 40), "Ask · Action", "", "What should the form do?", "",
+		"❯ 1. Submit answers", "  2. Cancel", "  3. Type something else", "",
+		"↑/↓ to navigate · enter to select · esc to cancel"}, "\n")
+	got := Classify(screen, "claude").Interaction
+	if got == nil || got.Kind != "single_select" || len(got.Options) != 2 || got.Options[1].Label != "Cancel" {
+		t.Fatalf("Classify = %+v", got)
+	}
+}

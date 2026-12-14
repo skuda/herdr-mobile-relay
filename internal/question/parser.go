@@ -10,7 +10,7 @@ import (
 
 var (
 	edgePattern      = regexp.MustCompile(`^[│|]\s*|\s*[│|]$`)
-	checkboxPattern  = regexp.MustCompile(`^\s*([❯›]?)\s*(\d+)\.\s*\[([^\]])\]\s*(.*?)\s*$`)
+	checkboxPattern  = regexp.MustCompile(`^\s*([❯›]?)\s*(\d+)\.\s*\[([^\]]*)\]\s*(.*?)\s*$`)
 	menuPattern      = regexp.MustCompile(`^\s*([❯›]?)\s*(\d+)\.\s+(.*?)\s*$`)
 	submitPattern    = regexp.MustCompile(`(?i)^\s*([❯›]?)\s*(?:\d+\.\s*)?(submit|next)\s*$`)
 	chatPattern      = regexp.MustCompile(`(?i)^\s*([❯›]?)\s*(?:\d+\.\s*)?chat about this\s*$`)

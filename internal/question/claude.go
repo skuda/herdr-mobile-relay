@@ -3,7 +3,6 @@ package question
 import (
 	"regexp"
 	"slices"
-	"strconv"
 	"strings"
 
 	"github.com/0cv/herdr-mobile-relay/internal/textutil"
@@ -18,6 +17,7 @@ var (
 	claudeTaskSummary        = regexp.MustCompile(`^… \+\d+ (?:in progress|pending|completed)(?:, \d+ (?:pending|completed))*$`)
 	claudeAskHeaderPattern   = regexp.MustCompile(`^Ask(?:\s+·\s+\S.*|\s{2,}\S.*)$`)
 	claudeAskSummaryPattern  = regexp.MustCompile(`^(\S[^:]*):\s+(\S.*)$`)
+	claudeAskCheckbox        = regexp.MustCompile(`^\s*([❯›]?)\s*(\d+)\.\s*\[([ ✔✓×xX])\]\s*(.*?)\s*$`)
 	claudeAskPlaceholder     = regexp.MustCompile(`(?i)^type something(?: else)?\.?$`)
 	sgrPattern               = regexp.MustCompile(`\x1b\[([0-9;]*)m`)
 )
@@ -56,7 +56,12 @@ func claudeAskControls(lines []string) (int, int, string) {
 	for end > 0 && claudeTrailingChrome(lines[end-1]) {
 		end--
 	}
-	footer, hint := footerMatching(lines[:end], claudeAskFooter)
+	return claudeAskForm(lines[:end])
+}
+
+// claudeAskForm is claudeAskControls for lines whose trailing chrome is already cut.
+func claudeAskForm(lines []string) (int, int, string) {
+	footer, hint := footerMatching(lines, claudeAskFooter)
 	if footer < 0 {
 		return -1, -1, ""
 	}
@@ -76,7 +81,11 @@ func parseClaudeAsk(p *pane, lines []string, header, footer int) *Interaction {
 		// A review page whose summary does not parse is still no choice.
 		return parseClaudeAskReview(lines[header+1:first], options, focus, current, total)
 	}
-	rows := lastRun(scanRows(lines, header+1, footer, rowScan{checkboxes: true, restartAtOne: true}))
+	if current > 1 && current == total+1 {
+		// In the captures, the Submit tab holds the review page and no choice.
+		return nil
+	}
+	rows := lastRun(scanRows(lines, header+1, footer, rowScan{checkbox: claudeAskCheckbox, restartAtOne: true}))
 	if len(rows) < 2 {
 		return nil
 	}
@@ -136,34 +145,22 @@ func claudeAskQuestion(lines []string) string {
 	return claudeQuestionFallback
 }
 
-// claudeReviewOptions reads the Submit answers and Cancel rows of a review page.
-// It returns nil options for other rows, and a nil focus without a marker.
+// claudeReviewOptions reads a review page's last numbered rows, Submit answers
+// and Cancel. It returns nil options for other rows, and a nil focus without a marker.
 func claudeReviewOptions(lines []string, from, to int) ([]Option, *Focus, int) {
-	var options []Option
-	var focus *Focus
-	first := -1
-	for index := from; index < to; index++ {
-		match := claudeReviewPattern.FindStringSubmatch(lines[index])
-		if match == nil {
-			continue
-		}
-		if first < 0 {
-			first = index
-		}
-		if number, _ := strconv.Atoi(match[2]); number != len(options)+1 {
-			return nil, nil, -1
-		}
-		if match[1] != "" {
-			focus = &Focus{Kind: "option", Index: len(options)}
-		}
-		options = append(options, Option{Index: len(options), Label: textutil.Compact(match[3], 500)})
-	}
-	if len(options) != 2 ||
-		!strings.EqualFold(options[0].Label, "Submit answers") ||
-		!strings.EqualFold(options[1].Label, "Cancel") {
+	rows := lastRun(scanRows(lines, from, to, rowScan{restartAtOne: true}))
+	if len(rows) != 2 || !strings.EqualFold(rows[0].text, "Submit answers") || !strings.EqualFold(rows[1].text, "Cancel") {
 		return nil, nil, -1
 	}
-	return options, focus, first
+	options := make([]Option, len(rows))
+	var focus *Focus
+	for index, row := range rows {
+		options[index] = Option{Index: index, Label: textutil.Compact(row.text, 500)}
+		if row.focus {
+			focus = &Focus{Kind: "option", Index: index}
+		}
+	}
+	return options, focus, rows[0].line
 }
 
 // parseClaudeAskReview reads the summary above the review rows of a form with

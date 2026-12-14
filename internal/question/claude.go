@@ -18,6 +18,8 @@ var (
 	claudeTaskSummary        = regexp.MustCompile(`^… \+\d+ (?:in progress|pending|completed)(?:, \d+ (?:pending|completed))*$`)
 	claudeAskHeaderPattern   = regexp.MustCompile(`^Ask(?:\s+·\s+\S.*|\s{2,}\S.*)$`)
 	claudeAskSummaryPattern  = regexp.MustCompile(`^(\S[^:]*):\s+(\S.*)$`)
+	claudeAskCheckbox        = regexp.MustCompile(`^\s*([❯›]?)\s*(\d+)\.\s*\[([ ✔✓×xX])\]\s*(.*?)\s*$`)
+	claudeAskPlaceholder     = regexp.MustCompile(`(?i)^type something(?: else)?\.?$`)
 	sgrPattern               = regexp.MustCompile(`\x1b\[([0-9;]*)m`)
 )
 
@@ -37,43 +39,33 @@ func claudeSessionTail(line string) bool {
 }
 
 // claudeAskControls returns the header and key hint lines of a question form
-// that ends the screen, or -1 for both.
-func claudeAskControls(lines []string) (int, int) {
+// that ends the screen, and the hint row, or -1 for both lines.
+func claudeAskControls(lines []string) (int, int, string) {
 	end := len(lines)
 	for end > 0 && (lines[end-1] == "" || strings.Trim(lines[end-1], "─━═_—│| ") == "" || claudeSessionTail(lines[end-1])) {
 		end--
 	}
-	footer := -1
-	for n := 1; n <= 3 && n <= end; n++ {
-		if lines[end-n] == "" {
-			break
-		}
-		if claudeAskFooter(strings.Join(lines[end-n:end], " ")) {
-			footer = end - n
-			break
-		}
-	}
+	footer, hint := footerMatching(lines[:end], claudeAskFooter)
 	if footer < 0 {
-		return -1, -1
+		return -1, -1, ""
 	}
 	header := lastLineMatching(lines[:footer], claudeAskHeaderPattern)
-	if header < 0 {
-		return -1, -1
+	// In the captured forms a rule sits above the header and none below it. The
+	// older form has a rule above its chat row, and the end of its wrapped hint
+	// row reads as this one.
+	if header < 0 || header > 0 && !pureRule.MatchString(lines[header-1]) ||
+		slices.ContainsFunc(lines[header+1:footer], pureRule.MatchString) {
+		return -1, -1, ""
 	}
-	return header, footer
+	return header, footer, hint
 }
 
-func parseClaudeAsk(p *pane) *Interaction {
-	lines := p.trimmed()
-	header, footer := claudeAskControls(lines)
-	if header < 0 {
-		return nil
-	}
+func parseClaudeAsk(p *pane, lines []string, header, footer int) *Interaction {
 	current, total := claudeAskPosition(p.raw[header])
 	if review := parseClaudeAskReview(lines, header, footer, current, total); review != nil {
 		return review
 	}
-	rows := lastRun(scanRows(lines, header+1, footer, rowScan{checkboxes: true, restartAtOne: true}))
+	rows := lastRun(scanRows(lines, header+1, footer, rowScan{checkboxes: true, checkbox: claudeAskCheckbox, restartAtOne: true}))
 	if len(rows) < 2 {
 		return nil
 	}
@@ -92,6 +84,10 @@ func parseClaudeAsk(p *pane) *Interaction {
 	if multi != (submit >= 0) {
 		return nil
 	}
+	// The form marks its focused row; a plain numbered list has no marker.
+	if !submitFocus && !slices.ContainsFunc(rows, func(row optionRow) bool { return row.focus }) {
+		return nil
+	}
 	end := footer
 	if multi {
 		end = submit
@@ -106,7 +102,7 @@ func parseClaudeAsk(p *pane) *Interaction {
 		Kind:           "single_select",
 		Question:       claudeAskQuestion(lines[header+1 : rows[0].line]),
 		Options:        options,
-		Other:          claudeOther(otherItem),
+		Other:          claudeAskOther(otherItem),
 		SubmitLabel:    nextOrSubmit(current, total),
 		CanGoBack:      current > 1,
 		QuestionIndex:  current,
@@ -123,6 +119,15 @@ func parseClaudeAsk(p *pane) *Interaction {
 		interaction.Other.Selected = !slices.ContainsFunc(options, func(option Option) bool { return option.Selected })
 	}
 	return finishInteraction(interaction)
+}
+
+// claudeAskOther reads the last row: the placeholder, or the typed answer,
+// which can start with a word the placeholder pattern of older forms matches.
+func claudeAskOther(item Option) Other {
+	if claudeAskPlaceholder.MatchString(item.Label) {
+		return Other{Selected: item.Selected}
+	}
+	return Other{Selected: item.Selected, Text: item.Label}
 }
 
 func claudeAskQuestion(lines []string) string {
@@ -142,7 +147,7 @@ func claudeAskQuestion(lines []string) string {
 // one "header: answer" line per question, then Submit answers and Cancel.
 func parseClaudeAskReview(lines []string, header, footer, current, total int) *Interaction {
 	var options []Option
-	focus := Focus{Kind: "option"}
+	var focus *Focus
 	first := -1
 	for index := header + 1; index < footer; index++ {
 		match := claudeReviewPattern.FindStringSubmatch(lines[index])
@@ -156,37 +161,42 @@ func parseClaudeAskReview(lines []string, header, footer, current, total int) *I
 			return nil
 		}
 		if match[1] != "" {
-			focus = Focus{Kind: "option", Index: len(options)}
+			focus = &Focus{Kind: "option", Index: len(options)}
 		}
 		options = append(options, Option{Index: len(options), Label: textutil.Compact(match[3], 500)})
 	}
-	if len(options) != 2 ||
+	if focus == nil || len(options) != 2 ||
 		!strings.EqualFold(options[0].Label, "Submit answers") ||
 		!strings.EqualFold(options[1].Label, "Cancel") {
 		return nil
+	}
+	// The review is the Submit tab, after one tab per question.
+	questions := 0
+	if current > 1 && current == total+1 {
+		questions = total
 	}
 	var summary []SummaryEntry
 	for _, line := range lines[header+1 : first] {
 		if line == "" {
 			continue
 		}
-		if match := claudeAskSummaryPattern.FindStringSubmatch(line); match != nil {
+		match := claudeAskSummaryPattern.FindStringSubmatch(line)
+		switch {
+		case match != nil && (questions == 0 || len(summary) < questions):
 			summary = append(summary, SummaryEntry{Question: match[1], Answer: match[2]})
-		} else if len(summary) > 0 {
+		case len(summary) > 0:
 			// A long answer wraps onto continuation lines.
 			summary[len(summary)-1].Answer += " " + line
-		} else {
+		default:
 			return nil
 		}
 	}
 	options[0].Description = summaryLines(summary, 1000)
 	options[0].Summary = summary
-	// The review is the Submit tab, after the question tabs.
-	if current < 1 || total < current {
+	if questions == 0 {
 		current = len(summary) + 1
-		total = current
 	}
-	return reviewInteraction("claude", options, focus, current > 1, current, total)
+	return reviewInteraction("claude", options, *focus, current > 1, current, current)
 }
 
 // claudeAskPosition reads the tab row of a form with several questions
@@ -235,10 +245,11 @@ func reverseVideoStart(raw string) int {
 }
 
 func parseClaude(p *pane) *Interaction {
-	if interaction := parseClaudeAsk(p); interaction != nil {
-		return interaction
-	}
 	lines := p.trimmed()
+	if header, footer, _ := claudeAskControls(lines); header >= 0 {
+		// A form the Ask parser rejects is no older form either.
+		return parseClaudeAsk(p, lines, header, footer)
+	}
 	var checkboxRows []optionRow
 	for index, line := range lines {
 		match := checkboxPattern.FindStringSubmatch(line)

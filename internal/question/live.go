@@ -156,13 +156,9 @@ func liveClaude(p *pane, agent string) Classification {
 	if end == 0 {
 		return Classification{}
 	}
-	// The end of an older wrapped hint row also reads as the new one, so only
-	// an Ask header settles the form.
-	if footer, hint := footerMatching(lines[:end], claudeAskFooter); footer > 0 {
-		header := lastLineMatching(lines[:footer], claudeAskHeaderPattern)
-		if header > 0 && pureRule.MatchString(lines[header-1]) {
-			return liveSpan(p, header, footer, hint, agent, AttentionQuestion)
-		}
+	// The probe also needs the rule above the Ask header on the screen.
+	if header, footer, hint := claudeAskControls(lines[:end]); header > 0 {
+		return liveSpan(p, header, footer, hint, agent, AttentionQuestion)
 	}
 	if footer, hint := knownFooter(lines[:end], claudeQuestionHints); footer > 0 {
 		chat := beforeBlanks(lines, footer) - 1

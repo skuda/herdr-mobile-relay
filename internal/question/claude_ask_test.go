@@ -2,6 +2,7 @@ package question
 
 import (
 	"reflect"
+	"strings"
 	"testing"
 
 	"github.com/0cv/herdr-mobile-relay/internal/question/testfixture"
@@ -223,7 +224,89 @@ func TestClaudeNamedSessionApproval(t *testing.T) {
 	}
 	live, reliable := ClassifyLive(frame, "claude")
 	if !reliable || live.Kind != AttentionApproval || !reflect.DeepEqual(live.Options, want) ||
-		ApprovalFingerprint(live) == "" {
+		live.Command != classification.Command || ApprovalFingerprint(live) == "" {
 		t.Fatalf("ClassifyLive = %+v (reliable=%t)", live, reliable)
+	}
+}
+
+// Option labels can start with brackets, and a menu printed in a reply marks
+// no focused row.
+func TestClaudeAskRowShapes(t *testing.T) {
+	screen := func(rows ...string) string {
+		lines := []string{strings.Repeat("─", 40), "Ask · Action", "", "Which action?", ""}
+		lines = append(lines, rows...)
+		return strings.Join(append(lines, "", "↑/↓ to navigate · enter to select · esc to cancel"), "\n")
+	}
+	bracketed := screen("❯ 1. Next", "  2. [dev] Local", "  3. [prod] Hosted", "  4. Type something else")
+	want := []string{"Next", "[dev] Local", "[prod] Hosted"}
+	classification := Classify(bracketed, "claude")
+	live, reliable := ClassifyLive(bracketed, "claude")
+	for _, got := range []Classification{classification, live} {
+		if got.Interaction == nil || got.Interaction.Kind != "single_select" {
+			t.Fatalf("bracketed labels = %+v (reliable=%t)", got, reliable)
+		}
+		var labels []string
+		for _, option := range got.Interaction.Options {
+			labels = append(labels, option.Label)
+		}
+		if !reflect.DeepEqual(labels, want) {
+			t.Fatalf("labels = %q, want %q", labels, want)
+		}
+	}
+
+	printed := screen("  1. Next", "  2. Local", "  3. Type something else")
+	if got := Classify(printed, "claude"); got.Kind == AttentionQuestion {
+		t.Fatalf("Classify of a menu without focus = %+v", got)
+	}
+	if got, reliable := ClassifyLive(printed, "claude"); !reliable || got.Kind != "" {
+		t.Fatalf("ClassifyLive of a menu without focus = %+v (reliable=%t)", got, reliable)
+	}
+}
+
+func TestClaudeAskTypedAnswerStartingWithOther(t *testing.T) {
+	frame := testfixture.ReplaceRow(t, attentionFixture(t, "claude-ask-other-typed.ansi"),
+		"❯ 4. my own answer", "  ❯ 4. Other approach")
+	want := Other{Selected: true, Text: "Other approach"}
+	if got := Classify(frame, "claude").Interaction; got == nil || got.Other != want {
+		t.Fatalf("Classify = %+v, want other %+v", got, want)
+	}
+	if live, reliable := ClassifyLive(frame, "claude"); !reliable || live.Interaction == nil || live.Interaction.Other != want {
+		t.Fatalf("ClassifyLive = %+v (reliable=%t)", live, reliable)
+	}
+}
+
+// A wrapped answer can hold a "word: text" line; the tab row says how many
+// questions the review lists.
+func TestClaudeAskReviewWrappedAnswer(t *testing.T) {
+	frame := testfixture.ReplaceRow(t, attentionFixture(t, "claude-ask-review.ansi"),
+		"Output:    Terminal", "  Output:    Terminal and\n  Note: keep tests")
+	want := []SummaryEntry{{Question: "Language", Answer: "Python"}, {Question: "Output", Answer: "Terminal and Note: keep tests"}}
+	for name, got := range map[string]*Interaction{
+		"Classify":     Classify(frame, "claude").Interaction,
+		"ClassifyLive": func() *Interaction { live, _ := ClassifyLive(frame, "claude"); return live.Interaction }(),
+	} {
+		if got == nil || !reflect.DeepEqual(got.Options[0].Summary, want) || got.QuestionIndex != 3 || got.QuestionTotal != 3 {
+			t.Fatalf("%s = %+v, want summary %+v at 3/3", name, got, want)
+		}
+	}
+}
+
+// An Ask line above an older form does not turn the end of its wrapped hint
+// row into the newer form.
+func TestClaudeAskHeaderAboveOlderForm(t *testing.T) {
+	wrapped := testfixture.ReplaceRow(t, attentionFixture(t, "claude-multi-select.ansi"),
+		claudeQuestionHints[0], "Enter to select ·\n↑/↓ to navigate · Esc to\ncancel")
+	want := Classify(wrapped, "claude")
+	wantLive, _ := ClassifyLive(wrapped, "claude")
+	if wantLive.Interaction == nil || !wantLive.Interaction.CanChat {
+		t.Fatalf("older form live = %+v", wantLive)
+	}
+	frame := testfixture.ReplaceRow(t, wrapped,
+		"Planning: /workspace/example-user/.claude/plans/ask-me-a-question-happy-bumblebee.md", "Ask · Example")
+	if got := Classify(frame, "claude"); !reflect.DeepEqual(got, want) {
+		t.Fatalf("Classify = %+v, want %+v", got, want)
+	}
+	if live, reliable := ClassifyLive(frame, "claude"); !reliable || live.Interaction == nil || live.Interaction.ID != wantLive.Interaction.ID {
+		t.Fatalf("ClassifyLive = %+v (reliable=%t), want %+v", live.Interaction, reliable, wantLive.Interaction)
 	}
 }

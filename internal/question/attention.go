@@ -138,8 +138,9 @@ func Classify(text, agent string) Classification {
 				commandLines := summaryLines
 				if kind == agentkind.Claude {
 					lines := p.trimmed()
-					for i := len(lines) - 1; i > 0; i-- {
-						if lines[i] == "Bash command" && pureRule.MatchString(lines[i-1]) {
+					// The live probe's span starts below the dialog's opening rule.
+					for i := len(lines) - 1; i >= 0; i-- {
+						if lines[i] == "Bash command" && (i == 0 || pureRule.MatchString(lines[i-1])) {
 							commandLines = lines[i+1:]
 							// Wrapped menu rows and a named session's rule follow the question.
 							for end, line := range commandLines {

@@ -71,7 +71,7 @@ func layoutHint(p *pane) bool {
 		return true
 	}
 	lines := p.trimmed()
-	if header, _ := claudeAskControls(lines); header >= 0 {
+	if header, _, _ := claudeAskControls(lines); header >= 0 {
 		return true
 	}
 	hasCheckbox, hasSubmit, hasChat := false, false, false

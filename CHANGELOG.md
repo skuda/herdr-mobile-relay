@@ -5,8 +5,48 @@ project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Added
+
+- An installed Rex or herdr-app relay can now publish a separately hosted phone
+  app without Herdr TUI. Use **Cloudflare → Configure App Deployment** to move
+  that role between relays on the same computer.
+- **Settings → Updates** names the relay that publishes the app and explains
+  why an update is blocked. Manual update help now includes commands for Rex
+  and herdr-app.
+- You can remove the Herdr TUI relay without losing your Rex or herdr-app
+  pairings or downloaded speech voices. If another service is installed,
+  setup asks you to move app publishing before removing the publisher's
+  Tailscale path, stable tunnel or TUI relay. If another relay's Cloudflare
+  tunnel config or credentials are in the folder being removed, uninstall
+  stops and names the file to move.
+
+### Changed
+
+- You can now manage **Pi Integration** from your phone with just the Rex or
+  herdr-app relay service installed. The switch appears on one service at a
+  time: Herdr TUI first, then Rex, then herdr-app. Reconnect after installing
+  or removing a service to see where the switch moved. Your Pi profiles keep
+  their settings.
+
 ### Fixed
 
+- In Rex and herdr-app, when one agent starts a different agent, the phone
+  keeps showing the original agent's Conversation instead of switching to
+  the wrong log or saying it is unavailable. After updating, restart
+  Claude Code, Codex, Cursor, Qoder, OpenCode, Omp and agy so their
+  Conversation appears again.
+- **Copy** works again for Pi agents. The relay now submits Pi's `/copy`
+  command instead of leaving it typed in the editor, and it no longer reports a
+  busy composer when an extension such as pi-powerline-footer changes Pi's
+  editor or footer.
+- **Copy** works again with recent Codex versions.
+- **Copy** no longer adds `/copy` to a prompt you've typed in Claude Code,
+  Codex, Kimi or Qoder. It asks you to finish or clear the prompt first.
+- The phone shows Claude Code questions again. Claude Code 2.1.339 changed
+  their layout, and the relay stopped recognizing single and multiple choice
+  questions, forms with several questions and their review page, also when
+  Herdr shows the agent as idle or done. Permission prompts in a named Claude
+  session (`--name` or `/rename`) now show their options too.
 - Retain sampled fullscreen Claude/Qoder history during this relay's opted-in
   Resize Session lease and pending restore, including reads from non-leasing
   clients. Keep the current footer fresh, queue trailing captures, and save

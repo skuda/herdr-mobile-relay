@@ -326,8 +326,16 @@ func detectApproval(p *pane, kind string) (approvalDialog, bool) {
 	if !approvalHeader(kind, header) {
 		return approvalDialog{}, false
 	}
-	tail := menuLines
+	tail, sourceStart := menuLines, headerStart
 	if kind == agentkind.Claude {
+		// A tall dialog shows its request above the header rows. The fingerprint has to cover
+		// it, or an answer could go to another request.
+		for i := rows[0].line - 1; i > latestCompleted; i-- {
+			if pureRule.MatchString(lines[i]) {
+				sourceStart = min(sourceStart, i+1)
+				break
+			}
+		}
 		// A named session's input rule and task panel can end the screen below the dialog.
 		tail = menuLines[:claudeLiveEnd(lines)]
 	}
@@ -345,7 +353,7 @@ func detectApproval(p *pane, kind string) (approvalDialog, bool) {
 	return approvalDialog{
 		options: options,
 		focus:   focus,
-		source:  strings.Join(menuLines[headerStart:rows[len(rows)-1].line+1], "\n"),
+		source:  strings.Join(menuLines[sourceStart:rows[len(rows)-1].line+1], "\n"),
 	}, true
 }
 

@@ -229,6 +229,25 @@ func TestClaudeNamedSessionApproval(t *testing.T) {
 	}
 }
 
+// The request of this dialog is more than 16 rows above its choices.
+func TestTallClaudeApprovalFingerprintCoversTheRequest(t *testing.T) {
+	frame := attentionFixture(t, "claude-tool-approval-second.ansi")
+	other := strings.Replace(frame, `"mail"`, `"inbox"`, 1)
+	if other == frame {
+		t.Fatal("fixture has no search value")
+	}
+	live := func(text, agent string) Classification {
+		classification, _ := ClassifyLive(text, agent)
+		return classification
+	}
+	for name, classify := range map[string]func(string, string) Classification{"pane": Classify, "screen": live} {
+		got, changed := ApprovalFingerprint(classify(frame, "claude")), ApprovalFingerprint(classify(other, "claude"))
+		if got == "" || changed == "" || got == changed {
+			t.Errorf("%s: fingerprints of two requests = %q and %q, want two", name, got, changed)
+		}
+	}
+}
+
 // Option labels can start with brackets, and a menu printed in a reply marks
 // no focused row.
 func TestClaudeAskRowShapes(t *testing.T) {

@@ -7,6 +7,11 @@ project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
+- When an agent asks for several approvals in a row, you can answer each of them
+  from the phone. The second answer failed with "A different response was already
+  submitted".
+- Two Claude Code approvals that differ only near the top of a tall dialog are
+  no longer taken for the same one.
 - After **Resize Session** changed how an approval dialog wrapped, a refused
   answer could stop you from answering again with "A different response was
   already submitted". You can now answer again if the refused answer sent no

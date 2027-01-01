@@ -8,6 +8,7 @@ package coordinator
 import (
 	"context"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -141,7 +142,7 @@ func TestRetryAfterDispatchedUnknownDoesNotRedispatch(t *testing.T) {
 func TestRefusedApprovalCanBeAnsweredAgain(t *testing.T) {
 	narrowPane := testfixture.ReplaceRow(t, approvalPane, "$ make check", "$ make\n  check")
 	wrapStored := func(_ *fakeBackend, state *State) error {
-		commitApprovalScreen(state, "pane-1", narrowPane)
+		commitApprovalScreen(state, "pane-1", "codex", narrowPane)
 		return nil
 	}
 	for name, test := range map[string]struct {
@@ -212,9 +213,10 @@ func TestRefusedApprovalCanBeAnsweredAgain(t *testing.T) {
 				t.Fatalf("polls after the refusal = %d, want %d", polls, test.polls)
 			}
 
+			// Back at its first width, the dialog has the refused answer's fingerprint again.
 			client.setHook("ReadPane", nil)
-			client.update(func(b *fakeBackend) { b.contents["pane-1"] = narrowPane })
-			commitApprovalScreen(state, "pane-1", narrowPane)
+			client.update(func(b *fakeBackend) { b.contents["pane-1"] = approvalPane })
+			commitApproval(state, "pane-1")
 			if current := blockedEventID(t, d, "pane-1"); current != eventID {
 				t.Fatalf("event ID changed from %q to %q", eventID, current)
 			}
@@ -225,5 +227,59 @@ func TestRefusedApprovalCanBeAnsweredAgain(t *testing.T) {
 				t.Fatalf("corrected answer sent %d times, want 1: %+v", len(sends), sends)
 			}
 		})
+	}
+}
+
+// Claude Code can show the next dialog in the screen update that removes the
+// answered one, so both share one blocked event.
+func TestNextDialogOfABlockedEventTakesItsOwnAnswer(t *testing.T) {
+	client := newFakeBackend()
+	state := NewState(testLogger())
+	d := newTestDispatcher(t, client, state)
+	phases := make(chan string, 4)
+	d.SetBroadcast(func(message any) {
+		if result, ok := message.(map[string]any); ok && result["type"] == "command_result" {
+			phases <- result["phase"].(string)
+		}
+	})
+	show := func(name string) *AgentState {
+		screen := liveFixture(t, name)
+		client.update(func(b *fakeBackend) { b.contents["pane-1"] = screen })
+		commitApprovalScreen(state, "pane-1", "claude", screen)
+		agent, _ := state.Agent("pane-1")
+		return agent
+	}
+
+	first := show("claude-tool-approval-first")
+	if result := d.Handle(t.Context(), probeResponse(first, 0)); !result.OK {
+		t.Fatalf("first answer = %+v", result)
+	}
+	if again := d.Handle(t.Context(), probeResponse(first, 2)); again.OK || again.Error != "A different response was already submitted" {
+		t.Fatalf("other answer to the answered dialog = %+v, want a conflict", again)
+	}
+
+	second := show("claude-tool-approval-second")
+	if second.BlockedEventID != first.BlockedEventID {
+		t.Fatalf("event ID changed from %q to %q", first.BlockedEventID, second.BlockedEventID)
+	}
+	select {
+	case phase := <-phases:
+		if phase != "confirmed" {
+			t.Fatalf("first answer ended as %q, want confirmed", phase)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("first answer was not confirmed by the next dialog")
+	}
+	for range 2 {
+		if result := d.Handle(t.Context(), probeResponse(second, 2)); !result.OK {
+			t.Fatalf("answer to the next dialog = %+v", result)
+		}
+	}
+	var keys []any
+	for _, call := range client.callsTo("SendKeys") {
+		keys = append(keys, call.Args[1])
+	}
+	if want := []any{[]string{"Enter"}, []string{"Down", "Down", "Enter"}}; !reflect.DeepEqual(keys, want) {
+		t.Fatalf("keys = %v, want %v", keys, want)
 	}
 }

@@ -437,7 +437,7 @@
                 <span>{mark.label + activityAge(agent, group)}</span>
               </span>
               {#if preview}
-                <span class="prompt-preview" class:prompt-full={interaction && quickQuestion(interaction)}>{preview}</span>
+                <span class="prompt-preview" class:prompt-full={options.length || (interaction && quickQuestion(interaction))}>{preview}</span>
               {/if}
             </span>
           </span>
@@ -445,7 +445,7 @@
         {#if blocked && !responding.has(agent.pane_id)}
           <div class="agent-actions" aria-label={`Actions for ${label}`}>
             {#if interaction && quickQuestion(interaction)}
-              {#each interaction.options as option, position (`${interaction.id}:${option.index ?? position}`)}
+              {#each interaction.options as option, position (`${agent.event_id}:${interaction.id}:${option.index ?? position}`)}
                 <Button
                   size="sm"
                   disabled={!inventoryReady}
@@ -459,7 +459,7 @@
                 {interaction.kind === 'multi_select' ? 'Choose options' : 'Choose answer'} ({interaction.options.length})
               </Button>
             {:else}
-              {#each options as option, index (`${index}:${option}`)}
+              {#each options as option, index (`${agent.event_id}:${agent.approval_fingerprint}:${index}:${option}`)}
                 <Button
                   variant={approvalButtonVariant(option, index, options.length)}
                   size="sm"

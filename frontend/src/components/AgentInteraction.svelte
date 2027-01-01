@@ -25,8 +25,8 @@
     <p role="alert">{#if error instanceof AppReloadHeld}{error.message}{:else}Question controls could not load. In Terminal, tap <KeyboardIcon label="Keyboard" inline /> to type an answer.{/if}</p>
   {/await}
 {:else if options.length}
-  <div class="quick-actions" aria-label="Approval choices">
-    {#each options as option, index (`${index}:${option}`)}
+  <div class="quick-actions approval-choices" aria-label="Approval choices">
+    {#each options as option, index (`${agent.event_id}:${agent.approval_fingerprint}:${index}:${option}`)}
       <Button disabled={responding || blocked}
         variant={approvalButtonVariant(option, index, options.length)}
         onclick={() => { if (!readOnly && !responding && !blocked) relayStore.respond(agent, index, options.length, option); }}

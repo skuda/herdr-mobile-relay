@@ -64,15 +64,14 @@ $ make check
 Enter to select · Esc to cancel`
 
 func commitApproval(state *State, paneID string) {
-	classification := question.Classify(approvalPane, "codex")
-	state.CommitInventory([]*AgentState{{
-		PaneID: paneID, Agent: "codex", Status: "blocked",
-		AttentionKind:       question.AttentionApproval,
-		Prompt:              classification.Prompt,
-		Command:             classification.Command,
-		Options:             append([]string(nil), classification.Options...),
-		ApprovalFingerprint: question.ApprovalFingerprint(classification),
-	}}, state.RevisionCounter())
+	commitApprovalScreen(state, paneID, "codex", approvalPane)
+}
+
+func commitApprovalScreen(state *State, paneID, agent, screen string) {
+	classification := question.Classify(screen, agent)
+	blocked := &AgentState{PaneID: paneID, Agent: agent, Status: "blocked"}
+	applyAttentionClassification(blocked, classification)
+	state.CommitInventory([]*AgentState{blocked}, state.RevisionCounter())
 }
 
 // T7 — §9.6 / §16.7: two clients approving the same (pane, event_id, index)

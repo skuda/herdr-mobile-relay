@@ -299,6 +299,64 @@ test('shows long approval choices in full on touch-sized buttons', async ({ page
   expect((await page.getByRole('button', { name: 'No', exact: true }).boundingBox())!.height).toBeGreaterThanOrEqual(44);
 });
 
+test('shows the whole request on a card with approval choices', async ({ page }) => {
+  const command = `make test && cp ${'/home/someone/a-long-folder-name'.repeat(5)} /tmp && rm -rf build`;
+  await connectFedora(page);
+  await server(page, 0, { type: 'agents', agents: [{ pane_id: 'w1:p1', status: 'blocked', attention_kind: 'approval', project: 'Long request', agent: 'claude', command, options: ['Yes', 'No'] }] });
+  const request = page.locator('.prompt-preview', { hasText: command });
+  await expect(request).toBeVisible();
+  expect(await request.evaluate((el) => el.scrollHeight <= el.clientHeight && el.scrollWidth <= el.clientWidth)).toBe(true);
+});
+
+test('wraps a long approval path in the Terminal view and keeps every choice on the screen', async ({ page }) => {
+  const path = 'Yes, and always allow /home/someone/projects/a-long-folder-name/frontend/src/components/AgentListWithAVeryLongUnbrokenFileName.svelte';
+  await openAgent(page, { pane_id: 'w1:p1', status: 'blocked', attention_kind: 'approval', project: 'Long path', agent: 'claude', options: ['Yes', path, 'No'] });
+  for (const name of ['Yes', path, 'No']) {
+    const choice = page.getByLabel('Approval choices').getByRole('button', { name, exact: true });
+    await expect(choice).toBeInViewport({ ratio: 1 });
+    expect((await choice.boundingBox())!.width).toBeGreaterThanOrEqual(44);
+  }
+});
+
+for (const view of ['approval card', 'Terminal view', 'question card'] as const) {
+  test(`a press that began on one dialog does not answer the next: ${view}`, async ({ page, browserName }) => {
+    const question = view === 'question card';
+    const dialog = (position: number) => ({
+      pane_id: 'w1:p1', status: 'blocked', project: 'Queue', agent: 'claude', event_id: `event-${question ? position : Math.floor(position / 2)}`, approval_fingerprint: `dialog-${position}`,
+      ...(question ? {
+        attention_kind: 'question', options: [],
+        interaction: {
+          id: 'same-question', kind: 'single_select', question: 'Proceed?', submit_label: 'Submit',
+          options: [{ index: 0, label: 'Yes' }, { index: 1, label: 'No' }], question_index: 1, question_total: 1,
+        },
+      } : { attention_kind: 'approval', options: ['Yes', 'No'] }),
+    });
+    await (view === 'Terminal view' ? openAgent(page, dialog(1)) : connectFedora(page));
+    const show = (position: number) => server(page, 0, { type: 'agents', agents: [dialog(position)] });
+    await show(1);
+    const yes = page.getByLabel(view === 'Terminal view' ? 'Approval choices' : 'Actions for Queue').getByRole('button', { name: 'Yes', exact: true });
+    const answers = async () => (await commands(page)).filter(({ type }) => type === (question ? 'answer_question' : 'respond'));
+
+    await yes.hover();
+    await page.mouse.down();
+    await show(2);
+    await page.mouse.up();
+    if (browserName === 'chromium') { // it sends the click of a touch to the button under the finger at release
+      await yes.hover();
+      const box = (await yes.boundingBox())!;
+      const session = await page.context().newCDPSession(page);
+      await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: box.x + box.width / 2, y: box.y + box.height / 2 }] });
+      await show(3);
+      await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    }
+    expect(await answers()).toEqual([]);
+    await yes.tap();
+    await expect.poll(answers).toHaveLength(1);
+    await show(4); // the next dialog does not wait for the answer of the last one
+    await expect(yes).toBeEnabled({ timeout: 2_000 });
+  });
+}
+
 test('answers a short single-choice question from its card in one tap', async ({ page }) => {
   const pageErrors: string[] = [];
   page.on('pageerror', (error) => pageErrors.push(error.message));

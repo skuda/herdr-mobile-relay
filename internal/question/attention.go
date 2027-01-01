@@ -5,8 +5,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/0cv/herdr-mobile-relay/internal/agentkind"
 	"github.com/0cv/herdr-mobile-relay/internal/slashcmd"
@@ -30,6 +32,8 @@ type Classification struct {
 	ApprovalFocus    int
 	Interaction      *Interaction
 	ApprovalIdentity string
+	// ApprovalPosition is the place of a Claude Code dialog in its queue, "2 of 3" in its title. 0 means not read.
+	ApprovalPosition int
 	approvalSource   string
 }
 
@@ -40,14 +44,19 @@ func ApprovalFingerprint(classification Classification) string {
 	if classification.ApprovalIdentity != "" {
 		return classification.ApprovalIdentity
 	}
+	if classification.ApprovalPosition > 0 {
+		classification.Prompt = "" // it has rows around the dialog, which can change while the dialog is open
+	}
 	encoded, err := json.Marshal(struct {
-		Source  string   `json:"source,omitempty"`
-		Prompt  string   `json:"prompt"`
-		Command string   `json:"command"`
-		Options []string `json:"options"`
+		Source   string   `json:"source,omitempty"`
+		Prompt   string   `json:"prompt"`
+		Command  string   `json:"command"`
+		Options  []string `json:"options"`
+		Position int      `json:"position,omitempty"`
 	}{
 		Source: stableApprovalSource(classification.approvalSource),
 		Prompt: classification.Prompt, Command: classification.Command, Options: classification.Options,
+		Position: classification.ApprovalPosition,
 	})
 	if err != nil {
 		return ""
@@ -55,6 +64,14 @@ func ApprovalFingerprint(classification Classification) string {
 	sum := sha256.Sum256(encoded)
 	return hex.EncodeToString(sum[:])
 }
+
+var (
+	approvalPositionPattern = regexp.MustCompile(`\s{2}(\d+) of \d+$`)
+	claudeFilePattern       = regexp.MustCompile(`^(?:Create|Edit|Overwrite) file`)
+	dashedRulePattern       = regexp.MustCompile(`^╌{3,}$`)
+	newOutputPattern        = regexp.MustCompile(`^[❯›>$●⏺•⎿✻✔◻◼]`)
+	outsideDialogPattern    = regexp.MustCompile(`^[^ ╌]`) // the rows of a dialog are indented
+)
 
 // A focus marker, the indentation that shifts with it, and trailing padding are
 // presentation: the same dialog with the cursor on another row is the same
@@ -135,21 +152,16 @@ func Classify(text, agent string) Classification {
 			command := dialog.command
 			summaryLines := approvalSummaryLines(p, kind)
 			if command == "" {
-				commandLines := summaryLines
-				if kind == agentkind.Claude {
-					if bash := claudeBashCommand(p.trimmed()); bash != nil {
-						commandLines = bash
-					}
-				}
-				command = approvalCommand(commandLines)
+				command = approvalCommand(summaryLines)
 			}
 			return Classification{
-				Kind:           AttentionApproval,
-				Prompt:         textutil.Compact(strings.Join(summaryLines, "\n"), 500),
-				Command:        textutil.Compact(command, 240),
-				Options:        dialog.options,
-				ApprovalFocus:  dialog.focus,
-				approvalSource: dialog.source,
+				Kind:             AttentionApproval,
+				Prompt:           textutil.Compact(strings.Join(summaryLines, "\n"), 500),
+				Command:          textutil.Compact(command, 402), // the phone shows 400, without a space at the end, and marks a longer one as cut
+				Options:          dialog.options,
+				ApprovalFocus:    dialog.focus,
+				ApprovalPosition: dialog.position,
+				approvalSource:   dialog.source,
 			}
 		}
 	}
@@ -169,28 +181,21 @@ func Classify(text, agent string) Classification {
 	}
 }
 
-// claudeBashCommand returns the lines of the latest "Bash command" dialog up to
-// its question, or nil when there is none or it is from an earlier turn.
-func claudeBashCommand(lines []string) []string {
-	for i := len(lines) - 1; i > 0; i-- {
-		if lines[i] != "Bash command" || !pureRule.MatchString(lines[i-1]) {
-			continue
-		}
-		// Wrapped menu rows and a named session's rule follow the question.
-		command, after := lines[i+1:], i+1
-		for end, line := range command {
-			if strings.EqualFold(line, "Do you want to proceed?") {
-				command, after = command[:end], i+1+end
-				break
-			}
-		}
-		// The description above the question can look like a turn-duration line.
-		if latestCompletedTurnLine(lines[after:]) >= 0 {
-			return nil
-		}
-		return command
+// claudeRequest returns what a dialog asks for. Two dashed rules in the first column enclose the input, and the rows
+// above it name the tool. For Bash they only describe the command, and a file is named in the question below.
+func claudeRequest(dialog []string) string {
+	rows := mapLines(dialog, strings.TrimSpace)
+	first, last := slices.IndexFunc(dialog, dashedRulePattern.MatchString), lastLineMatching(dialog, dashedRulePattern)
+	if first == last {
+		return approvalCommand(rows[1:])
 	}
-	return nil
+	request := slices.Concat(rows[min(1, first):first], rows[first+1:last]) // without a title, first is 0
+	if strings.HasPrefix(rows[0], "Bash command") {
+		request = rows[first+1 : last]
+	} else if claudeFilePattern.MatchString(rows[0]) {
+		request = rows[last+1:]
+	}
+	return strings.Join(request, " ")
 }
 
 func approvalSummaryLines(p *pane, kind string) []string {
@@ -268,10 +273,11 @@ func hermesApprovalRows(rows []approvalMenuRow) ([]approvalMenuRow, int, bool) {
 }
 
 type approvalDialog struct {
-	options []string
-	focus   int
-	command string
-	source  string
+	options  []string
+	focus    int
+	command  string
+	source   string
+	position int
 }
 
 func detectApproval(p *pane, kind string) (approvalDialog, bool) {
@@ -326,8 +332,20 @@ func detectApproval(p *pane, kind string) (approvalDialog, bool) {
 	if !approvalHeader(kind, header) {
 		return approvalDialog{}, false
 	}
-	tail := menuLines
+	tail, command, position := menuLines, "", 0
 	if kind == agentkind.Claude {
+		// A dialog starts below its top rule. Its request can be above the header rows.
+		title := lastLineMatching(menuLines[:rows[0].line-1], pureRule) + 1
+		if title > 0 && lastLineMatching(menuLines[title:rows[0].line], outsideDialogPattern) < 0 {
+			headerStart, position = title+1, 1
+			if match := approvalPositionPattern.FindStringSubmatch(lines[title]); match != nil {
+				position, _ = strconv.Atoi(match[1])
+			}
+			command = claudeRequest(mapLines(p.raw[title:rows[0].line], func(row string) string {
+				return strings.TrimRight(textutil.StripANSI(row), " \t\r") // a command can end a row with "|"
+			}))
+			menuEnd = joinClaudeLabels(menuLines, rows, utf8.RuneCountInString(menuLines[title-1]))
+		}
 		// A named session's input rule and task panel can end the screen below the dialog.
 		tail = menuLines[:claudeLiveEnd(lines)]
 	}
@@ -343,9 +361,11 @@ func detectApproval(p *pane, kind string) (approvalDialog, bool) {
 		}
 	}
 	return approvalDialog{
-		options: options,
-		focus:   focus,
-		source:  strings.Join(menuLines[headerStart:rows[len(rows)-1].line+1], "\n"),
+		options:  options,
+		focus:    focus,
+		command:  command,
+		source:   strings.Join(menuLines[headerStart:rows[len(rows)-1].line+1], "\n"),
+		position: position,
 	}, true
 }
 
@@ -572,6 +592,26 @@ func latestApprovalMenu(lines []string) []approvalMenuRow {
 	return nil
 }
 
+// joinClaudeLabels adds the rows that a screen of this width wraps a label to, and returns the last row of the menu.
+func joinClaudeLabels(lines []string, rows []approvalMenuRow, width int) int {
+	end := -1
+	for i := range rows {
+		end = rows[i].line
+		indent := utf8.RuneCountInString(lines[end]) - utf8.RuneCountInString(menuPattern.FindStringSubmatch(lines[end])[3])
+		for _, line := range lines[end+1:] {
+			text := strings.TrimLeft(line, " ")
+			word, _, _ := strings.Cut(text, " ")
+			fits := utf8.RuneCountInString(lines[end]+word)+1 < width
+			if len(line)-len(text) != indent || i == len(rows)-1 && (fits || newOutputPattern.MatchString(text)) {
+				break // below the last choice, a word that fits on the row above is newer output
+			}
+			rows[i].label = textutil.Compact(rows[i].label+" "+text, 500)
+			end++
+		}
+	}
+	return end
+}
+
 func approvalContinuation(line string) bool {
 	lower := strings.ToLower(line)
 	return strings.HasPrefix(line, " ") ||
@@ -608,6 +648,7 @@ func approvalHeader(kind, header string) bool {
 	case agentkind.Claude:
 		return strings.Contains(lower, "do you want to proceed") ||
 			strings.Contains(lower, "would you like to proceed") ||
+			strings.Contains(lower, "do you want to allow claude to fetch") ||
 			strings.Contains(lower, "do you want to") &&
 				(strings.Contains(lower, "create") ||
 					strings.Contains(lower, "edit") ||

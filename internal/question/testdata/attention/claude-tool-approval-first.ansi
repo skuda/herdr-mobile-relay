@@ -1,0 +1,34 @@
+[2m[37m[49m●[0m Thinking for [1m4s[0m, calling lab-dns [1m2[0m
+[1m  [0mtimes… [2m[37m(ctrl+o to expand)[0m
+
+[94m────────────────────────────────────────
+ [1mTool use[0m                        [2m[37m1 of 2[0m
+ [1mlab-dns — DNS records Tool: [0;2m[37m(MCP)[0m
+[37m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ [2mzone: [0m"lab.example"
+ [2m[37msearch: [0m"inbox"
+[37m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ [3m[39mAbout the [1mlab-dns — DNS records [0;3mTool:[0m
+[3m [0;2m│ [3m[37mUse this when the user asks to[0m
+ [2m│ [3m[37msee, list or check DNS records,…[0m
+ [2m[37m(ctrl+o to expand description)[0m
+
+ [2m│ [0mHook
+ [2m│ [0;1mPreToolUse:mcp__lab-dns__dns_records[0m
+ [2m│ [0mrequires confirmation for this
+ [2m│ [0mtool:
+ [2m│ [0mUnclassified cloud-resource tool —
+ [2m│ [0mconfirm to be safe. [2m[settings][0m
+ [2m[37msettings.json to update hooks[0m
+
+ [2m│ [0mThis tool: lab-dns — DNS records
+ Do you want to proceed?
+ [94m❯ [2m[37m1. [0m[94mYes[39m
+   [2m[37m2. [0mYes, and don't ask again for this
+      tool in this project
+   [2m[37m3. [0mNo
+
+ [2m[37mtab to amend · esc to cancel[0m
+[37m──────────────────────────── lab-chief ─
+
+

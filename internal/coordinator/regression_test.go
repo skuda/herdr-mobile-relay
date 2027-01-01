@@ -7,13 +7,17 @@ package coordinator
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/0cv/herdr-mobile-relay/internal/activity"
 	"github.com/0cv/herdr-mobile-relay/internal/herdr"
 	"github.com/0cv/herdr-mobile-relay/internal/protocol"
+	"github.com/0cv/herdr-mobile-relay/internal/question/testfixture"
 )
 
 func TestTransitionActivityPreservesExtract(t *testing.T) {
@@ -132,5 +136,230 @@ func TestRetryAfterDispatchedUnknownDoesNotRedispatch(t *testing.T) {
 		t.Fatalf("approval re-dispatched after dispatched_unknown: %d SendKeys calls, want 1 "+
 			"(the ledger must retain the claim on an uncertain dispatch to block retry)\ncalls: %+v",
 			len(sends), client.recorded())
+	}
+}
+
+// Resizing the pane wraps the same dialog again: its fingerprint changes, its
+// event ID does not.
+func TestRefusedApprovalCanBeAnsweredAgain(t *testing.T) {
+	narrowPane := testfixture.ReplaceRow(t, approvalPane, "$ make check", "$ make\n  check")
+	wrapStored := func(_ *fakeBackend, state *State) error {
+		commitApprovalScreen(state, "pane-1", "codex", narrowPane)
+		return nil
+	}
+	for name, test := range map[string]struct {
+		queued bool // change runs before the read instead of during it
+		change func(*fakeBackend, *State) error
+		want   string
+		polls  int
+	}{
+		"the stored dialog changed in the queue":    {true, wrapStored, "This approval request is no longer current", 1},
+		"the stored dialog changed during the read": {false, wrapStored, "This approval request is no longer current", 1},
+		"the dialog was wrapped again": {false, func(client *fakeBackend, _ *State) error {
+			client.update(func(b *fakeBackend) { b.contents["pane-1"] = narrowPane })
+			return nil
+		}, "Approval choices are no longer available", 1},
+		"the read timed out": {false, func(*fakeBackend, *State) error {
+			return startedFailure("read timed out")
+		}, notSentRetrySafe, 0},
+		"Herdr refused the read": {false, func(*fakeBackend, *State) error {
+			return refusalByCode("protocol_mismatch")
+		}, herdr.RefusalMessage("protocol_mismatch"), 0},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := newFakeBackend()
+			client.contents["pane-1"] = approvalPane
+			state := NewState(testLogger())
+			d := newTestDispatcher(t, client, state)
+			polls := 0
+			d.SetWakePoll(func() { polls++ })
+			commitApproval(state, "pane-1")
+			eventID := blockedEventID(t, d, "pane-1")
+			answer := func(index int) protocol.Inbound {
+				agent, _ := state.Agent("pane-1")
+				return probeResponse(agent, index)
+			}
+
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			defer cancel()
+			gate := newReleaseGate()
+			go d.scheduler.Execute(ctx, ScheduleOptions{Command: Command{
+				PaneID: "pane-1", Deadline: time.Now().Add(10 * time.Second),
+			}, PaneGeneration: state.Generation("pane-1")}, EffectFunc(func(ctx context.Context, _ WorkerToken) EffectResult {
+				_ = gate.hook(nil)(ctx, fakeCall{})
+				return EffectResult{}
+			}))
+			select {
+			case <-gate.entered:
+			case <-ctx.Done():
+				t.Fatal("the pane was not held: ", ctx.Err())
+			}
+			first := d.HandleAdmitted(t.Context(), answer(0), func() {
+				if test.queued {
+					_ = test.change(client, state)
+				} else {
+					client.setHook("ReadPane", func(context.Context, fakeCall) error { return test.change(client, state) })
+				}
+				gate.open()
+			})
+			if first.OK || first.Phase != "not_started" || first.Error != test.want {
+				t.Fatalf("first answer = %+v, want not_started with %q", first, test.want)
+			}
+			if sends := client.callsTo("SendKeys"); len(sends) != 0 {
+				t.Fatalf("refused answer sent keys: %+v", sends)
+			}
+			if reads := client.count("ReadPane"); (reads == 0) != test.queued {
+				t.Fatalf("pane reads = %d, queued change = %v", reads, test.queued)
+			}
+			if polls != test.polls {
+				t.Fatalf("polls after the refusal = %d, want %d", polls, test.polls)
+			}
+
+			client.setHook("ReadPane", nil)
+			client.update(func(b *fakeBackend) { b.contents["pane-1"] = narrowPane })
+			commitApprovalScreen(state, "pane-1", "codex", narrowPane)
+			if current := blockedEventID(t, d, "pane-1"); current != eventID {
+				t.Fatalf("event ID changed from %q to %q", eventID, current)
+			}
+			if second := d.Handle(t.Context(), answer(1)); !second.OK {
+				t.Fatalf("corrected answer = %+v, want it accepted", second)
+			}
+			if sends := client.callsTo("SendKeys"); len(sends) != 1 {
+				t.Fatalf("corrected answer sent %d times, want 1: %+v", len(sends), sends)
+			}
+		})
+	}
+}
+
+// showClaudeApproval puts a screen on the pane and polls it.
+func showClaudeApproval(client *fakeBackend, state *State, screen string) *AgentState {
+	client.update(func(b *fakeBackend) { b.contents["pane-1"] = screen })
+	commitApprovalScreen(state, "pane-1", "claude", screen)
+	agent, _ := state.Agent("pane-1")
+	return agent
+}
+
+// Claude Code can show the next dialog of its queue in the screen update that removes
+// the answered one, so the pane has no other status between them.
+func TestNextApprovalOfAQueueTakesItsOwnAnswer(t *testing.T) {
+	client := newFakeBackend()
+	state := NewState(testLogger())
+	d := newTestDispatcher(t, client, state)
+	results := make(chan map[string]any, 4)
+	d.SetBroadcast(func(message any) {
+		if result, ok := message.(map[string]any); ok && result["type"] == "command_result" {
+			results <- result
+		}
+	})
+	first := showClaudeApproval(client, state, liveFixture(t, "claude-tool-approval-first"))
+	old := probeResponse(first, 0)
+	old.RequestID = "first"
+	if result := d.Handle(t.Context(), old); !result.OK {
+		t.Fatalf("first answer = %+v", result)
+	}
+	second := showClaudeApproval(client, state, liveFixture(t, "claude-tool-approval-second"))
+	if second.BlockedEventID == first.BlockedEventID {
+		t.Fatal("the next approval has the event ID of the answered one")
+	}
+	if late := d.Handle(t.Context(), old); late.OK {
+		t.Fatalf("late answer to the first approval = %+v, want a refusal", late)
+	}
+	next := probeResponse(second, 2)
+	next.RequestID = "second"
+	for range 2 {
+		if result := d.Handle(t.Context(), next); !result.OK {
+			t.Fatalf("answer to the next approval = %+v", result)
+		}
+	}
+	var keys []any
+	for _, call := range client.callsTo("SendKeys") {
+		keys = append(keys, call.Args[1])
+	}
+	if want := []any{[]string{"Enter"}, []string{"Down", "Down", "Enter"}}; !reflect.DeepEqual(keys, want) {
+		t.Fatalf("keys = %v, want %v", keys, want)
+	}
+	select {
+	case result := <-results:
+		if result["request_id"] != "first" || result["phase"] != "confirmed" {
+			t.Fatalf("first result = %+v, want the first answer confirmed", result)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the next approval did not confirm the first answer")
+	}
+}
+
+// A redraw proves no progress: the agent may not have read the first key yet, and a
+// second one could answer the next request.
+func TestRedrawnApprovalTakesNoSecondKey(t *testing.T) {
+	first, second := liveFixture(t, "claude-tool-approval-first"), liveFixture(t, "claude-tool-approval-second")
+	redraw := func(frame, text, replacement string) string {
+		changed := strings.Replace(frame, text, replacement, 1)
+		if changed == frame {
+			t.Fatalf("fixture has no %q", text)
+		}
+		return changed
+	}
+	for name, frames := range map[string][2]string{
+		"longer queue":      {first, redraw(first, "1 of 2", "1 of 3")},
+		"number comes late": {redraw(first, "1 of 2", "      "), first},
+		"number goes away":  {second, redraw(second, "2 of 2", "      ")},
+		"another wrap":      {first, redraw(first, "confirm to be safe.", "confirm\n │ to be safe.")},
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := newFakeBackend()
+			state := NewState(testLogger())
+			d := newTestDispatcher(t, client, state)
+			shown := showClaudeApproval(client, state, frames[0])
+			if result := d.Handle(t.Context(), probeResponse(shown, 0)); !result.OK {
+				t.Fatalf("first answer = %+v", result)
+			}
+			redrawn := showClaudeApproval(client, state, frames[1])
+			if redrawn.BlockedEventID != shown.BlockedEventID {
+				t.Fatal("the redraw started a new blocked event")
+			}
+			d.Handle(t.Context(), probeResponse(redrawn, 0))
+			if sends := client.callsTo("SendKeys"); len(sends) != 1 {
+				t.Fatalf("the approval got %d key sends, want 1: %+v", len(sends), sends)
+			}
+		})
+	}
+}
+
+// A poll read "2 of 2", and the agent went on to a new queue before the poll was stored.
+func TestOlderReadDoesNotFollowAnApprovalQueue(t *testing.T) {
+	state := NewState(testLogger())
+	commit := func(position int, base int64) *AgentState {
+		state.CommitInventory([]*AgentState{{PaneID: "pane-1", Agent: "claude", Status: "blocked", ApprovalPosition: position,
+			AttentionKind: "approval", Command: fmt.Sprint("request ", position)}}, base)
+		agent, _ := state.Agent("pane-1")
+		return agent
+	}
+	commit(2, state.RevisionCounter())
+	base := state.RevisionCounter()
+	state.CommitEvent("pane-1", "working", 1)
+	state.CommitEvent("pane-1", "blocked", 2)
+	current := commit(1, state.RevisionCounter())
+	if got := commit(2, base); got.BlockedEventID != current.BlockedEventID || got.Command != current.Command {
+		t.Fatalf("an older read replaced the open approval: %+v", got)
+	}
+	if got := commit(2, state.RevisionCounter()); got.BlockedEventID == current.BlockedEventID {
+		t.Fatal("the next approval of the new queue has the event of the first one")
+	}
+}
+
+// Position 0 is a screen without an approval, or one whose top was not read.
+func TestOnlyAHigherApprovalPositionStartsANewEvent(t *testing.T) {
+	state := NewState(testLogger())
+	event := ""
+	for step, next := range []struct {
+		position int
+		newEvent bool
+	}{{0, true}, {2, false}, {2, false}, {0, false}, {1, false}, {0, false}, {3, true}, {1, false}} {
+		state.CommitInventory([]*AgentState{{PaneID: "pane-1", Agent: "claude", Status: "blocked", ApprovalPosition: next.position}}, state.RevisionCounter())
+		agent, _ := state.Agent("pane-1")
+		if (agent.BlockedEventID != event) != next.newEvent {
+			t.Fatalf("step %d, position %d: new event = %t, want %t", step, next.position, !next.newEvent, next.newEvent)
+		}
+		event = agent.BlockedEventID
 	}
 }

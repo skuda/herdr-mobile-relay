@@ -86,6 +86,14 @@ func (d *Dispatcher) handleApproval(ctx context.Context, req commandRequest) *Co
 
 	generation := d.state.Generation(req.paneID)
 
+	// An outdated answer sends no key. not_started releases the ledger claim, so
+	// the phone can answer the same event again after the poll.
+	refuse := func(message string) EffectResult {
+		result := d.fail(req.requestID, "approval", req.paneID, message)
+		result.Phase = "not_started"
+		d.wake()
+		return EffectResult{Result: result}
+	}
 	result := d.schedule(ctx, req, ScheduleOptions{
 		Command:     d.command(req, "approval", approvalDeadline),
 		LedgerKey:   ledgerKey,
@@ -93,10 +101,13 @@ func (d *Dispatcher) handleApproval(ctx context.Context, req commandRequest) *Co
 	}, EffectFunc(func(effectCtx context.Context, token WorkerToken) EffectResult {
 		current, ok := d.state.Agent(req.paneID)
 		if !ok || !approvalCurrent(current, payload) || (agent != nil && agent.StrictAttention && !current.StrictAttention) {
-			return EffectResult{Result: d.fail(req.requestID, "approval", req.paneID, "This approval request is no longer current")}
+			return refuse("This approval request is no longer current")
 		}
 		classification, err := d.readApproval(effectCtx, current)
 		if err != nil {
+			if !herdr.IsRefused(err) {
+				err = fmt.Errorf("send approval keys: %w; read approval: %v", herdr.ErrNotStarted, err)
+			}
 			return EffectResult{Result: d.failErr(req.requestID, "approval", req.paneID, err)}
 		}
 		fingerprint := payload.Fingerprint
@@ -107,7 +118,7 @@ func (d *Dispatcher) handleApproval(ctx context.Context, req commandRequest) *Co
 			len(classification.Options) != payload.Total ||
 			classification.Options[payload.Index] != payload.Choice ||
 			question.ApprovalFingerprint(classification) != fingerprint {
-			return EffectResult{Result: d.fail(req.requestID, "approval", req.paneID, "Approval choices are no longer available")}
+			return refuse("Approval choices are no longer available")
 		}
 		if stale := d.paneSessionCurrent(token, req.requestID, "approval"); stale != nil {
 			return EffectResult{Result: stale}
@@ -115,7 +126,7 @@ func (d *Dispatcher) handleApproval(ctx context.Context, req commandRequest) *Co
 		after, ok := d.state.Agent(req.paneID)
 		if !ok || after.Generation != current.Generation || !approvalCurrent(after, payload) ||
 			after.StrictAttention != current.StrictAttention || after.LiveIdentity != current.LiveIdentity {
-			return EffectResult{Result: d.fail(req.requestID, "approval", req.paneID, "This approval request is no longer current")}
+			return refuse("This approval request is no longer current")
 		}
 		if err := d.herdr.SendKeys(
 			effectCtx,

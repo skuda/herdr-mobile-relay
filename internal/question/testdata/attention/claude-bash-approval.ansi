@@ -1,0 +1,29 @@
+
+[94m──────────────────────────────────────────────
+ [1mBash command[0m
+ [2m[37mCreate, list and remove lab-alpha-one.txt[0m
+
+[37m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ [39mtouch lab-alpha-one.txt && ls -la
+  lab-alpha-one.txt && rm lab-alpha-one.txt
+[37m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+[39m Do you want to proceed?
+ [94m❯ [2m[37m1. [0m[94mYes[39m
+   [2m[37m2. [0mYes, and don't ask again for [1mtouch[0m
+      [1mlab-alpha-one.txt [0mand [1mrm[0m
+      [1mlab-alpha-one.txt [0mcommands in [1m/home/use[0m
+      [1mr/projects/a-project-with-a-long-direct[0m
+      [1mory-name/and-a-long-subdirectory/work[0m
+   [2m[37m3. [0mYes, and switch to auto mode [2m[37m· auto[0m
+      [2m[37mmode handles these prompts for you[0m
+   [2m[37m4. [0mNo
+
+ [2m[37mtab to amend · esc to cancel[0m
+[37m────────────────────────────────── lab-chief ─
+
+
+
+
+
+

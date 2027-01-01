@@ -56,9 +56,9 @@ func newPromotedDispatcher(t *testing.T, frame, agent string) (*Dispatcher, *fak
 
 func probeResponse(a *AgentState, index int) protocol.Inbound {
 	if a.AttentionKind == question.AttentionQuestion {
-		return protocol.Inbound{Type: "answer_question", RequestID: "question", PaneID: "pane", InteractionID: a.InteractionID, SelectedIndices: []int{index}}
+		return protocol.Inbound{Type: "answer_question", RequestID: "question", PaneID: a.PaneID, InteractionID: a.InteractionID, SelectedIndices: []int{index}}
 	}
-	return protocol.Inbound{Type: "respond", RequestID: a.BlockedEventID, PaneID: "pane", EventID: a.BlockedEventID,
+	return protocol.Inbound{Type: "respond", RequestID: a.BlockedEventID, PaneID: a.PaneID, EventID: a.BlockedEventID,
 		ApprovalFingerprint: a.ApprovalFingerprint, Choice: a.Options[index], Index: intPtr(index), Total: intPtr(len(a.Options))}
 }
 

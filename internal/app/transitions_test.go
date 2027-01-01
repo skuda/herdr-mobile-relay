@@ -375,6 +375,37 @@ func TestApprovalPushSuppressedWhenAttentionIsReclassified(t *testing.T) {
 	}
 }
 
+func TestBlockedTransitionFollowsTheNextApprovalOfAQueue(t *testing.T) {
+	s := handlerTestServer(t)
+	broadcast := &recordingTransitionBroadcast{messages: make(chan any, 1)}
+	s.transitionBroadcast = broadcast
+	s.state.CommitInventory([]*coordinator.AgentState{{
+		PaneID: "pane-1", Agent: "claude", Status: "blocked", AttentionKind: question.AttentionApproval,
+		Options: []string{"Yes", "No"}, ApprovalFingerprint: "first", ApprovalPosition: 1,
+	}}, s.state.RevisionCounter())
+	first, _ := s.state.Agent("pane-1")
+	s.transitionEnrich = func(_ context.Context, agent *coordinator.AgentState) {
+		setAgentAttention(s.state, agent, question.Classification{
+			Kind: question.AttentionApproval, Options: agent.Options, ApprovalIdentity: "second", ApprovalPosition: 2,
+		})
+	}
+	s.handleTransition(t.Context(), "pane-1", "claude", "relay", "blocked", s.state.Revision("pane-1"), time.Now().UnixMilli())
+
+	second, _ := s.state.Agent("pane-1")
+	if second.ApprovalFingerprint != "second" || second.BlockedEventID == first.BlockedEventID {
+		t.Fatalf("fingerprint %q, event %q after %q: want the next approval with its own event",
+			second.ApprovalFingerprint, second.BlockedEventID, first.BlockedEventID)
+	}
+	select {
+	case message := <-broadcast.messages:
+		if got := message.(map[string]any)["event_id"]; got != second.BlockedEventID {
+			t.Fatalf("broadcast event = %v, want %q", got, second.BlockedEventID)
+		}
+	default:
+		t.Fatal("the next approval was not broadcast")
+	}
+}
+
 func TestChatCompletionRetiresWaitingAlertAfterUnchangedPoll(t *testing.T) {
 	s := handlerTestServer(t)
 	s.state.EnableIdleQuestionProbe()

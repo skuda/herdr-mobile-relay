@@ -1,0 +1,50 @@
+=== claude-fetch-approval agent=claude
+LayoutHint: false
+Parse: nil
+Classify: {Kind:approval Prompt:Claude wants to fetch content from example.com url: https://example.com/docs/page prompt: title Do you want to allow Claude to fetch this content? ❯ 1. Yes 2. Yes, and don't ask again for example.com 3. No, and tell Claude what to do differently ────────────────────────────────── lab-chief ─ Command:Claude wants to fetch content from example.com url: https://example.com/docs/page prompt: title Options:[Yes Yes, and don't ask again for example.com No, and tell Claude what to do differently] ApprovalFocus:0 Interaction:<nil> ApprovalIdentity: ApprovalPosition:1 approvalSource: Claude wants to fetch content from
+ example.com
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ url: https://example.com/docs/page
+ prompt: title
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ Do you want to allow Claude to fetch this
+ content?
+ ❯ 1. Yes
+   2. Yes, and don't ask again for
+      example.com
+   3. No, and tell Claude what to do}
+Classify.Interaction: nil
+ApprovalFingerprint: "bedff6e012cb2536c8aa68e9acc08c055be9ed34d7de8442e0a79963c6c6dd47"
+=== claude-fetch-approval agent=hermes
+LayoutHint: false
+Parse: nil
+Classify: {Kind:unknown Prompt:Claude wants to fetch content from example.com url: https://example.com/docs/page prompt: title Do you want to allow Claude to fetch this content? ❯ 1. Yes 2. Yes, and don't ask again for example.com 3. No, and tell Claude what to do differently ────────────────────────────────── lab-chief ─ Command: Options:[] ApprovalFocus:0 Interaction:<nil> ApprovalIdentity: approvalSource:}
+Classify.Interaction: nil
+ApprovalFingerprint: ""
+=== claude-fetch-approval agent=agy
+LayoutHint: false
+Parse: nil
+Classify: {Kind:unknown Prompt:Claude wants to fetch content from example.com url: https://example.com/docs/page prompt: title Do you want to allow Claude to fetch this content? ❯ 1. Yes 2. Yes, and don't ask again for example.com 3. No, and tell Claude what to do differently ────────────────────────────────── lab-chief ─ Command: Options:[] ApprovalFocus:0 Interaction:<nil> ApprovalIdentity: approvalSource:}
+Classify.Interaction: nil
+ApprovalFingerprint: ""
+=== claude-fetch-approval agent=claude crlf
+LayoutHint: false
+Parse: nil
+Classify: {Kind:approval Prompt:Claude wants to fetch content from example.com url: https://example.com/docs/page prompt: title Do you want to allow Claude to fetch this content? ❯ 1. Yes 2. Yes, and don't ask again for example.com 3. No, and tell Claude what to do differently ────────────────────────────────── lab-chief ─ Command:Claude wants to fetch content from example.com url: https://example.com/docs/page prompt: title Options:[Yes Yes, and don't ask again for example.com No, and tell Claude what to do differently] ApprovalFocus:0 Interaction:<nil> ApprovalIdentity: ApprovalPosition:1 approvalSource: Claude wants to fetch content from
+ example.com
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ url: https://example.com/docs/page
+ prompt: title
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ Do you want to allow Claude to fetch this
+ content?
+ ❯ 1. Yes
+   2. Yes, and don't ask again for
+      example.com
+   3. No, and tell Claude what to do}
+Classify.Interaction: nil
+ApprovalFingerprint: "bedff6e012cb2536c8aa68e9acc08c055be9ed34d7de8442e0a79963c6c6dd47"

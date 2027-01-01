@@ -1436,6 +1436,22 @@ describe('relay command store', () => {
     expect(get(relayStore.agents)[0]).toMatchObject({ status, interaction: null });
   });
 
+  it('keeps a pending question until the next dialog', () => {
+    const socket = connectRelay({ capabilities: ['attention_classification'] });
+    const blocked = (event_id: string) => ({
+      pane_id: 'w1:p1', status: 'blocked', event_id, attention_kind: 'question',
+      interaction: { id: 'same-question', kind: 'single_select', question: 'Which?', options: [{ index: 0, label: 'Apple' }, { index: 1, label: 'Pear' }] },
+    });
+    socket.message({ type: 'agents', agents: [blocked('wait-1')] });
+    const paneId = get(relayStore.agents)[0].pane_id;
+    relayStore.markResponding(paneId);
+    socket.message({ type: 'agents', agents: [{ pane_id: 'w1:p1', status: 'working', event_id: '' }] });
+    expect(get(relayStore.responding).has(paneId)).toBe(true);
+    socket.message({ type: 'agents', agents: [blocked('wait-1')] });
+    socket.message({ type: 'agents', agents: [blocked('wait-2')] });
+    expect(get(relayStore.responding).has(paneId)).toBe(false);
+  });
+
   it('drops the promoted controls and pending answer on a replacement generation', () => {
     const socket = connectRelay({ capabilities: ['attention_classification', 'idle_question_probe'] });
     const target = { pane_id: 'w1:p1', ...exactAgentFields() };

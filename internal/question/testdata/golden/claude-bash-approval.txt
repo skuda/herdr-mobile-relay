@@ -1,0 +1,56 @@
+=== claude-bash-approval agent=claude
+LayoutHint: false
+Parse: nil
+Classify: {Kind:approval Prompt:touch lab-alpha-one.txt && ls -la lab-alpha-one.txt && rm lab-alpha-one.txt ❯ 1. Yes 2. Yes, and don't ask again for touch lab-alpha-one.txt and rm lab-alpha-one.txt commands in /home/use r/projects/a-project-with-a-long-direct ory-name/and-a-long-subdirectory/work 3. Yes, and switch to auto mode · auto mode handles these prompts for you 4. No ────────────────────────────────── lab-chief ─ Command:touch lab-alpha-one.txt && ls -la lab-alpha-one.txt && rm lab-alpha-one.txt Options:[Yes Yes, and don't ask again for touch lab-alpha-one.txt and rm lab-alpha-one.txt commands in /home/use r/projects/a-project-with-a-long-direct ory-name/and-a-long-subdirectory/work Yes, and switch to auto mode · auto mode handles these prompts for you No] ApprovalFocus:0 Interaction:<nil> ApprovalIdentity: ApprovalPosition:1 approvalSource: Create, list and remove lab-alpha-one.txt
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ touch lab-alpha-one.txt && ls -la
+  lab-alpha-one.txt && rm lab-alpha-one.txt
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don't ask again for touch
+      lab-alpha-one.txt and rm
+      lab-alpha-one.txt commands in /home/use
+      r/projects/a-project-with-a-long-direct
+      ory-name/and-a-long-subdirectory/work
+   3. Yes, and switch to auto mode · auto
+      mode handles these prompts for you
+   4. No}
+Classify.Interaction: nil
+ApprovalFingerprint: "2cc2848c40751a1a676fe23999b03a9930dd51ba546f3f7b9f64b2fa07a4fc8d"
+=== claude-bash-approval agent=hermes
+LayoutHint: false
+Parse: nil
+Classify: {Kind:unknown Prompt:touch lab-alpha-one.txt && ls -la lab-alpha-one.txt && rm lab-alpha-one.txt ❯ 1. Yes 2. Yes, and don't ask again for touch lab-alpha-one.txt and rm lab-alpha-one.txt commands in /home/use r/projects/a-project-with-a-long-direct ory-name/and-a-long-subdirectory/work 3. Yes, and switch to auto mode · auto mode handles these prompts for you 4. No ────────────────────────────────── lab-chief ─ Command: Options:[] ApprovalFocus:0 Interaction:<nil> ApprovalIdentity: approvalSource:}
+Classify.Interaction: nil
+ApprovalFingerprint: ""
+=== claude-bash-approval agent=agy
+LayoutHint: false
+Parse: nil
+Classify: {Kind:unknown Prompt:touch lab-alpha-one.txt && ls -la lab-alpha-one.txt && rm lab-alpha-one.txt ❯ 1. Yes 2. Yes, and don't ask again for touch lab-alpha-one.txt and rm lab-alpha-one.txt commands in /home/use r/projects/a-project-with-a-long-direct ory-name/and-a-long-subdirectory/work 3. Yes, and switch to auto mode · auto mode handles these prompts for you 4. No ────────────────────────────────── lab-chief ─ Command: Options:[] ApprovalFocus:0 Interaction:<nil> ApprovalIdentity: approvalSource:}
+Classify.Interaction: nil
+ApprovalFingerprint: ""
+=== claude-bash-approval agent=claude crlf
+LayoutHint: false
+Parse: nil
+Classify: {Kind:approval Prompt:touch lab-alpha-one.txt && ls -la lab-alpha-one.txt && rm lab-alpha-one.txt ❯ 1. Yes 2. Yes, and don't ask again for touch lab-alpha-one.txt and rm lab-alpha-one.txt commands in /home/use r/projects/a-project-with-a-long-direct ory-name/and-a-long-subdirectory/work 3. Yes, and switch to auto mode · auto mode handles these prompts for you 4. No ────────────────────────────────── lab-chief ─ Command:touch lab-alpha-one.txt && ls -la lab-alpha-one.txt && rm lab-alpha-one.txt Options:[Yes Yes, and don't ask again for touch lab-alpha-one.txt and rm lab-alpha-one.txt commands in /home/use r/projects/a-project-with-a-long-direct ory-name/and-a-long-subdirectory/work Yes, and switch to auto mode · auto mode handles these prompts for you No] ApprovalFocus:0 Interaction:<nil> ApprovalIdentity: ApprovalPosition:1 approvalSource: Create, list and remove lab-alpha-one.txt
+
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ touch lab-alpha-one.txt && ls -la
+  lab-alpha-one.txt && rm lab-alpha-one.txt
+╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+ Do you want to proceed?
+ ❯ 1. Yes
+   2. Yes, and don't ask again for touch
+      lab-alpha-one.txt and rm
+      lab-alpha-one.txt commands in /home/use
+      r/projects/a-project-with-a-long-direct
+      ory-name/and-a-long-subdirectory/work
+   3. Yes, and switch to auto mode · auto
+      mode handles these prompts for you
+   4. No}
+Classify.Interaction: nil
+ApprovalFingerprint: "2cc2848c40751a1a676fe23999b03a9930dd51ba546f3f7b9f64b2fa07a4fc8d"

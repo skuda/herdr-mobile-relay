@@ -1092,6 +1092,7 @@ textarea { min-height: 6.5rem; resize: vertical; }
 }
 
 /* Approval choices wrap instead of being cut, and each row fills the card. */
-.agent-actions .button { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; white-space: normal; }
-/* A question answered from its card is shown whole. */
+.agent-actions .button { flex-grow: 1; }
+.agent-actions .button, .approval-choices .button { flex-basis: auto; min-width: 0; overflow-wrap: anywhere; white-space: normal; }
+/* A question or an approval answered from its card is not cut after three lines. */
 .prompt-preview.prompt-full { display: block; }

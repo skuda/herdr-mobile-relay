@@ -171,6 +171,23 @@ export function approvalOptions(agent: Partial<Agent> | null | undefined): strin
   return options.length >= 2 ? options : [];
 }
 
+/** Keys the choices by their dialog, so the next dialog gets new buttons. */
+export function approvalKey(agent: Partial<Agent>): string {
+  return `${agent.event_id || ''}:${agent.approval_fingerprint || ''}`;
+}
+
+const pressedButtons = new WeakSet<EventTarget>();
+
+export function notePress(event: Event): void {
+  if (event.currentTarget) pressedButtons.add(event.currentTarget);
+}
+
+/** Chromium sends a tap to the button under the finger at release, also when the press began on
+    the button that it replaced. Keyboard and screen reader clicks have no press and detail 0. */
+export function pressBeganHere(event: MouseEvent): boolean {
+  return event.detail === 0 || Boolean(event.currentTarget && pressedButtons.has(event.currentTarget));
+}
+
 export function approvalButtonTone(option: string, index: number, total: number): 'approve' | 'trust' | 'deny' {
   const value = normalizeInlineText(option).toLowerCase();
   if (index === total - 1 || /\b(no|deny|reject|cancel|exit)\b/.test(value)) return 'deny';

@@ -16,6 +16,10 @@ project follows [Semantic Versioning](https://semver.org/).
   whole shell command. In a named session the phone showed the session name.
   Choices that wrap on a narrow screen show their whole text, and a web fetch
   approval has its buttons.
+- In the Terminal view, a long path in an approval choice wraps. It could push
+  the other choices off the screen.
+- A tap that starts on one approval no longer answers the next one when the
+  dialog changes under your finger.
 - After **Resize Session** changed how an approval dialog wrapped, a refused
   answer could stop you from answering again with "A different response was
   already submitted". You can now answer again if the refused answer sent no

@@ -14,9 +14,12 @@
     agentStatusMarks,
     agentStatusSinceAt,
     approvalButtonVariant,
+    approvalKey,
     approvalOptions,
     homeAgentLabel,
     hostLabel,
+    notePress,
+    pressBeganHere,
     questionInteraction,
     sessionName,
     sortedAgents,
@@ -459,13 +462,14 @@
                 {interaction.kind === 'multi_select' ? 'Choose options' : 'Choose answer'} ({interaction.options.length})
               </Button>
             {:else}
-              {#each options as option, index (`${index}:${option}`)}
+              {#each options as option, index (`${approvalKey(agent)}:${index}:${option}`)}
                 <Button
                   variant={approvalButtonVariant(option, index, options.length)}
                   size="sm"
                   disabled={!inventoryReady}
                   title={!inventoryReady ? 'Agent controls are unavailable until Herdr inventory recovers.' : undefined}
-                  onclick={() => respond(agent, index, options.length, option)}
+                  onpointerdown={notePress}
+                  onclick={(event) => { if (pressBeganHere(event)) respond(agent, index, options.length, option); }}
                 >{option}</Button>
               {/each}
             {/if}

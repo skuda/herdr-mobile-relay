@@ -299,6 +299,57 @@ test('shows long approval choices in full on touch-sized buttons', async ({ page
   expect((await page.getByRole('button', { name: 'No', exact: true }).boundingBox())!.height).toBeGreaterThanOrEqual(44);
 });
 
+test('wraps a long approval path in the Terminal view and keeps every choice on the screen', async ({ page }) => {
+  const path = 'Yes, and always allow /home/someone/projects/a-long-folder-name/frontend/src/components/AgentListWithAVeryLongUnbrokenFileName.svelte';
+  await openAgent(page, { pane_id: 'w1:p1', status: 'blocked', attention_kind: 'approval', project: 'Long path', agent: 'claude', options: ['Yes', path, 'No'] });
+  const width = page.viewportSize()!.width;
+  for (const name of ['Yes', path, 'No']) {
+    const box = (await page.getByLabel('Approval choices').getByRole('button', { name, exact: true }).boundingBox())!;
+    expect(box.x).toBeGreaterThanOrEqual(0);
+    expect(box.x + box.width).toBeLessThanOrEqual(width);
+    expect(box.width).toBeGreaterThanOrEqual(44);
+  }
+});
+
+for (const view of ['card', 'Terminal view'] as const) {
+  test(`a press that began on one approval does not answer the next from the ${view}`, async ({ page, browserName }) => {
+    const approval = (position: number) => ({
+      pane_id: 'w1:p1', status: 'blocked', attention_kind: 'approval', project: 'Queue', agent: 'claude',
+      event_id: `event-${position}`, approval_fingerprint: `dialog-${position}`, options: ['Yes', 'No'],
+    });
+    if (view === 'card') {
+      await connectFedora(page);
+      await server(page, 0, { type: 'agents', agents: [approval(1)] });
+    } else {
+      await openAgent(page, approval(1));
+    }
+    const choices = page.getByLabel(view === 'card' ? 'Actions for Queue' : 'Approval choices');
+    const yes = choices.getByRole('button', { name: 'Yes', exact: true });
+    await expect(yes).toBeEnabled();
+    const box = (await yes.boundingBox())!;
+    const point = { x: Math.round(box.x + box.width / 2), y: Math.round(box.y + box.height / 2) };
+    const answers = async () => (await commands(page)).filter((command) => command.type === 'respond');
+
+    await page.mouse.move(point.x, point.y);
+    await page.mouse.down();
+    await server(page, 0, { type: 'agents', agents: [approval(2)] });
+    await page.mouse.up();
+    if (browserName === 'chromium') {
+      const session = await page.context().newCDPSession(page);
+      await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
+      await server(page, 0, { type: 'agents', agents: [approval(3)] });
+      await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+      await session.detach();
+    }
+    await expect(yes).toBeEnabled();
+    expect(await answers()).toEqual([]);
+
+    await server(page, 0, { type: 'agents', agents: [approval(4)] });
+    await yes.click();
+    await expect.poll(answers).toMatchObject([{ index: 0, event_id: 'event-4', approval_fingerprint: 'dialog-4' }]);
+  });
+}
+
 test('answers a short single-choice question from its card in one tap', async ({ page }) => {
   const pageErrors: string[] = [];
   page.on('pageerror', (error) => pageErrors.push(error.message));

@@ -19,10 +19,12 @@ type Matcher struct {
 	a   []string
 	b   []string
 	b2j map[string][]int
+	// Scratch of FindLongestMatch. Entry j is the length of the match ending at b[j-1].
+	lengths, next []int
 }
 
 func NewMatcher(a, b []string) *Matcher {
-	m := &Matcher{a: a, b: b}
+	m := &Matcher{a: a, b: b, lengths: make([]int, len(b)+1), next: make([]int, len(b)+1)}
 	m.buildB2J()
 	return m
 }
@@ -37,10 +39,11 @@ func (m *Matcher) buildB2J() {
 // FindLongestMatch finds the longest matching block in a[alo:ahi] and b[blo:bhi].
 func (m *Matcher) FindLongestMatch(alo, ahi, blo, bhi int) Match {
 	besti, bestj, bestsize := alo, blo, 0
-	j2len := make(map[int]int)
+	lengths, next := m.lengths, m.next
+	clear(lengths[blo:bhi])
 
 	for i := alo; i < ahi; i++ {
-		newj2len := make(map[int]int)
+		clear(next[blo:bhi])
 		for _, j := range m.b2j[m.a[i]] {
 			if j < blo {
 				continue
@@ -48,15 +51,15 @@ func (m *Matcher) FindLongestMatch(alo, ahi, blo, bhi int) Match {
 			if j >= bhi {
 				break
 			}
-			k := j2len[j-1] + 1
-			newj2len[j] = k
+			k := lengths[j] + 1
+			next[j+1] = k
 			if k > bestsize {
 				besti = i - k + 1
 				bestj = j - k + 1
 				bestsize = k
 			}
 		}
-		j2len = newj2len
+		lengths, next = next, lengths
 	}
 
 	return Match{A: besti, B: bestj, Size: bestsize}

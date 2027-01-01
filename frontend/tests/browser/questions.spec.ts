@@ -355,12 +355,16 @@ for (const view of ['approval card', 'approval in the Terminal view', 'question 
       await server(page, 0, { type: 'agents', agents: [dialog(3)] });
       await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
       await session.detach();
+      // Older Safari versions send the click of a tap without a pointer type.
+      await yes.dispatchEvent('pointerdown');
+      await server(page, 0, { type: 'agents', agents: [dialog(3.5)] });
+      await yes.dispatchEvent('click', { detail: 1 });
     }
     await expect(yes).toBeEnabled();
     expect(await answers()).toEqual([]);
 
     await server(page, 0, { type: 'agents', agents: [dialog(4)] });
-    await yes.click();
+    await yes.tap();
     await expect.poll(answers).toMatchObject([question ? { interaction_id: 'dialog-4' } : { index: 0, approval_fingerprint: 'dialog-4' }]);
   });
 }

@@ -1,9 +1,10 @@
 <script module lang="ts">
-  // The button that got the latest press.
-  let pressed: Element | null = null;
-  document.addEventListener('pointerdown', ({ target }) => {
-    pressed = target instanceof Element ? target.closest('button') : null;
-  }, true);
+  // Where the press began that has no click yet.
+  let pressed: Node | null = null;
+  const forget = () => { pressed = null; };
+  document.addEventListener('pointerdown', ({ target }) => { pressed = target as Node; }, true);
+  document.addEventListener('pointercancel', forget, true);
+  window.addEventListener('click', forget); // after the button's own handler
 </script>
 
 <script lang="ts">
@@ -20,8 +21,9 @@
 
   let { variant = 'default', size = 'default', class: className = '', children, type = 'button', onpress, ...rest }: Props = $props();
   const answer = $derived(onpress && {
+    // A click from the keyboard has detail 0, and a screen reader can click without a press.
     onclick: (event: MouseEvent) => {
-      if ((event as PointerEvent).pointerType !== 'touch' || pressed === event.currentTarget) onpress();
+      if (event.detail === 0 || !pressed || (event.currentTarget as Node).contains(pressed)) onpress();
     },
   });
 </script>

@@ -316,6 +316,14 @@ func TestClaudeApprovalRequestWithUnusualRows(t *testing.T) {
 	if len(home.Options) != 3 || home.Options[1] != "Yes, and always allow $HOME/code" {
 		t.Errorf("a choice ends before a dollar sign: %q", home.Options)
 	}
+	timed := Classify(top+" Bash command\n"+dashes+" echo \"waiting for 10s\"\n"+dashes+
+		" Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and don't ask again for echo\n      \"waiting for 10s\" commands\n   3. No", "claude")
+	if len(timed.Options) != 3 || timed.Options[1] != `Yes, and don't ask again for echo "waiting for 10s" commands` {
+		t.Errorf("a choice like a finished turn ends the dialog: %q", timed.Options)
+	}
+	if bare := Classify(" make deploy\n"+strings.Repeat("\n", 15)+proceed, "claude"); bare.Command == "…" {
+		t.Error("the request is only an ellipsis")
+	}
 	blank := Classify(top+" Bash command\n"+dashes+" ls\n"+dashes+proceed+"\n      \u00a0", "claude") // no-break space
 	if !slices.Equal(blank.Options, []string{"Yes", "No"}) {
 		t.Errorf("choices above a blank row = %q", blank.Options)

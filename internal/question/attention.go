@@ -355,8 +355,8 @@ func detectApproval(p *pane, kind string) (approvalDialog, bool) {
 	}
 
 	latestCompleted := latestCompletedTurnLine(lines)
-	if kind == agentkind.Claude && latestCompleted < rows[0].line {
-		latestCompleted = claudeTurnEnd(menuLines[:rows[0].line])
+	if kind == agentkind.Claude {
+		latestCompleted = claudeTurnEnd(menuLines)
 	}
 	if rows[0].line <= latestCompleted {
 		return approvalDialog{}, false
@@ -387,7 +387,7 @@ func detectApproval(p *pane, kind string) (approvalDialog, bool) {
 		}
 		menuEnd = joinClaudeLabels(menuLines, rows, width)
 		command = claudeApprovalCommand(menuLines[sourceStart:rows[0].line])
-		if position == 0 && headerStart > latestCompleted+1 {
+		if position == 0 && command != "" && headerStart > latestCompleted+1 {
 			command = "… " + command // the top of the dialog is above the rows that were read
 		}
 		// A named session's input rule and task panel can end the screen below the dialog.

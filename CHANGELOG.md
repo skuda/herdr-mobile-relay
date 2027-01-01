@@ -7,15 +7,15 @@ project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
-- When an agent asks for several approvals in a row, you can answer each of them
-  from the phone. The second answer failed with "A different response was already
-  submitted".
+- When Claude Code asks for several approvals in a row, you can answer each of
+  them from the phone. The second answer failed with "A different response was
+  already submitted".
 - Two Claude Code approvals that differ only near the top of a tall dialog are
   no longer taken for the same one.
-- Claude Code approvals show their request again in a named session, instead of
-  the session name, and an approval of an MCP tool or a web fetch shows its
-  input. Choices that wrap on a narrow screen show their whole text, and a web
-  fetch approval has its buttons.
+- A Claude Code approval shows what it asks for: the tool and its input, or the
+  whole shell command. In a named session the phone showed the session name.
+  Choices that wrap on a narrow screen show their whole text, and a web fetch
+  approval has its buttons.
 - After **Resize Session** changed how an approval dialog wrapped, a refused
   answer could stop you from answering again with "A different response was
   already submitted". You can now answer again if the refused answer sent no

@@ -59,7 +59,7 @@ func (d *Dispatcher) handleApproval(ctx context.Context, req commandRequest) *Co
 	if payload.Total < 2 || payload.Total > 20 || payload.Index < 0 || payload.Index >= payload.Total {
 		return d.fail(req.requestID, "approval", req.paneID, "Approval choice is no longer available")
 	}
-	ledgerKey := approvalLedgerKey(req.paneID, payload)
+	ledgerKey := approvalLedgerKey(req.paneID, payload.EventID)
 	payloadHash := hashPayload(payload)
 	agent, ok := d.state.Agent(req.paneID)
 	if ok && agent.Status == "blocked" && !approvalCurrent(agent, payload) {
@@ -148,7 +148,7 @@ func (d *Dispatcher) handleApproval(ctx context.Context, req commandRequest) *Co
 	d.activities.record("approval", "approved", fmt.Sprintf("Approved option %d", payload.Index+1), req.paneID, req.requestID)
 	d.wake()
 	d.startWatcher(func(ctx context.Context) {
-		d.watchApproval(ctx, req.requestID, req.paneID, payload, generation)
+		d.watchApproval(ctx, req.requestID, req.paneID, payload.EventID, generation)
 	})
 	return result
 }
@@ -184,28 +184,51 @@ func approvalKeys(target, current int) []string {
 	return append(keys, "Enter")
 }
 
-func (d *Dispatcher) watchApproval(parent context.Context, requestID, paneID string, payload approvalPayload, generation int64) {
+func (d *Dispatcher) watchApproval(parent context.Context, requestID, paneID, eventID string, generation int64) {
 	ctx, cancel := context.WithTimeout(parent, approvalPollTimeout)
 	defer cancel()
 	ticker := time.NewTicker(approvalPollInterval)
 	defer ticker.Stop()
-	settle := func(phase string) {
-		d.commitAndBroadcastPhase(approvalLedgerKey(paneID, payload), generation, requestID, "approval", paneID, phase)
-	}
+	phase := "unconfirmed"
 	for {
 		select {
 		case <-ctx.Done():
-			settle("unconfirmed")
+			d.commitAndBroadcastPhase(
+				approvalLedgerKey(paneID, eventID),
+				generation,
+				requestID,
+				"approval",
+				paneID,
+				phase,
+			)
 			return
 		case <-ticker.C:
 			if d.state.Generation(paneID) != generation {
 				return
 			}
 			agent, ok := d.state.Agent(paneID)
-			// The next dialog can follow at once, in the same blocked event.
-			if !ok || agent.Status != "blocked" || agent.BlockedEventID != payload.EventID ||
-				agent.AttentionKind != question.AttentionApproval || agent.ApprovalFingerprint != payload.Fingerprint {
-				settle("confirmed")
+			if !ok || agent.Status != "blocked" || agent.BlockedEventID == "" || agent.BlockedEventID != eventID {
+				phase = "confirmed"
+				d.commitAndBroadcastPhase(
+					approvalLedgerKey(paneID, eventID),
+					generation,
+					requestID,
+					"approval",
+					paneID,
+					phase,
+				)
+				return
+			}
+			if agent.AttentionKind != question.AttentionApproval {
+				phase = "confirmed"
+				d.commitAndBroadcastPhase(
+					approvalLedgerKey(paneID, eventID),
+					generation,
+					requestID,
+					"approval",
+					paneID,
+					phase,
+				)
 				return
 			}
 		}
@@ -674,9 +697,8 @@ func (d *Dispatcher) finishQuestionWatch(
 	}
 }
 
-// A blocked event can hold several dialogs in a row; each takes its own answer.
-func approvalLedgerKey(paneID string, payload approvalPayload) string {
-	return "approval\x00" + paneID + "\x00" + payload.EventID + "\x00" + payload.Fingerprint
+func approvalLedgerKey(paneID, eventID string) string {
+	return "approval\x00" + paneID + "\x00" + eventID
 }
 
 func questionOperationLedgerKey(action, paneID, interactionID, requestID string) string {

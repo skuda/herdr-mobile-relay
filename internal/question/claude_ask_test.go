@@ -212,7 +212,7 @@ func TestClaudeNamedSessionApproval(t *testing.T) {
 	frame := attentionFixture(t, "claude-named-session-approval.ansi")
 	want := []string{
 		"Yes",
-		"Yes, and always allow access to /home/user/code/notes-app/examples/project-template " +
+		"Yes, and always allow access to /home/user/code/notes-app/examples/project-template" +
 			"local/sample-workspace/documents/drafts/2026/december/notes-- from this project",
 		"Yes, and switch to auto mode · auto mode handles these prompts for you",
 		"No",
@@ -238,12 +238,55 @@ func TestClaudeApprovalShowsItsRequestAndWholeLabels(t *testing.T) {
 			[]string{"Yes", "Yes, and don't ask again for this tool in this project", "No"}},
 		{"claude-fetch-approval", "Claude wants to fetch content from example.com url: https://example.com/docs/page prompt: title",
 			[]string{"Yes", "Yes, and don't ask again for example.com", "No, and tell Claude what to do differently"}},
+		{"claude-bash-approval", "touch lab-alpha-one.txt && ls -la lab-alpha-one.txt && rm lab-alpha-one.txt",
+			[]string{"Yes", "Yes, and don't ask again for touch lab-alpha-one.txt and rm lab-alpha-one.txt commands in " +
+				"/home/user/projects/a-project-with-a-long-directory-name/and-a-long-subdirectory/work",
+				"Yes, and switch to auto mode · auto mode handles these prompts for you", "No"}},
 		{"claude-create-file-approval", "Do you want to create lab-file.txt?",
 			[]string{"Yes", "Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)", "No"}},
 	} {
 		got := Classify(attentionFixture(t, tc.fixture+".ansi"), "claude")
 		if got.Kind != AttentionApproval || got.Command != tc.command || !reflect.DeepEqual(got.Options, tc.options) {
 			t.Errorf("%s: kind %q, command %q, options %q", tc.fixture, got.Kind, got.Command, got.Options)
+		}
+	}
+}
+
+func TestClaudeApprovalIgnoresAnEarlierDialogAndNewerOutput(t *testing.T) {
+	earlier := attentionFixture(t, "claude-bash-approval.ansi")
+	got := Classify(earlier+"\n"+attentionFixture(t, "claude-tool-approval-first.ansi"), "claude")
+	if want := `lab-dns — DNS records Tool: (MCP) zone: "lab.example" search: "inbox"`; got.Command != want {
+		t.Errorf("command below an earlier dialog = %q, want %q", got.Command, want)
+	}
+	frame := attentionFixture(t, "claude-tool-approval-second.ansi")
+	ruled := strings.Replace(frame, "settings.json to update hooks", "────────────────────", 1)
+	if got := Classify(ruled, "claude"); ruled == frame || ApprovalPosition(got) != 2 || !strings.HasPrefix(got.Command, "lab-dns") {
+		t.Errorf("a rule inside the dialog cut it: position %d, command %q", ApprovalPosition(got), got.Command)
+	}
+	for _, row := range []string{"❯ Ask anything", "● Done", "$ make"} {
+		screen := "────────\n Bash command\n make check\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n      " + row
+		if got := Classify(screen, "claude"); got.Kind == AttentionApproval {
+			t.Errorf("newer row %q is read as part of a choice: %q", row, got.Options)
+		}
+	}
+}
+
+func TestApprovalPosition(t *testing.T) {
+	for _, tc := range []struct {
+		fixture, agent string
+		want           int
+	}{
+		{"claude-tool-approval-first", "claude", 1},
+		{"claude-tool-approval-second", "claude", 2},
+		{"claude-fetch-approval", "claude", 1},
+		{"codex-final-approval", "codex", 1},
+	} {
+		frame := attentionFixture(t, tc.fixture+".ansi")
+		if got := ApprovalPosition(Classify(frame, tc.agent)); got != tc.want {
+			t.Errorf("%s = %d, want %d", tc.fixture, got, tc.want)
+		}
+		if live, _ := ClassifyLive(frame, tc.agent); live.Kind != "" && ApprovalPosition(live) != tc.want {
+			t.Errorf("%s on the screen = %d, want %d", tc.fixture, ApprovalPosition(live), tc.want)
 		}
 	}
 }

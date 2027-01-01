@@ -130,12 +130,16 @@ func (s *Server) transitionBlocked(
 			return
 		}
 		persisted, attentionRevision, ok := s.state.CommitAttentionClassification(
-			paneID, blockedEventID, paneGeneration, blockedContentRevision, classificationFromAgent(agentState), agentState.LiveIdentity,
+			paneID, blockedEventID, paneGeneration, blockedContentRevision, classificationFromAgent(agentState), agentState.LiveIdentity, agentState.ApprovalPosition,
 		)
-		if !ok || !transitionCurrent() {
+		if !ok {
 			return
 		}
 		agentState = persisted
+		blockedEventID = persisted.BlockedEventID
+		if !transitionCurrent() {
+			return
+		}
 		classifiedAttentionRevision = attentionRevision
 	}
 	classifiedCurrent := func() bool {
@@ -404,6 +408,7 @@ func setAgentAttention(
 	agent.Command = classification.Command
 	agent.Options = nil
 	agent.ApprovalFingerprint = ""
+	agent.ApprovalPosition = question.ApprovalPosition(classification)
 	agent.Interaction = nil
 	agent.InteractionID = ""
 	switch classification.Kind {

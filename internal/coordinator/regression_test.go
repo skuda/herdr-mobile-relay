@@ -7,8 +7,10 @@ package coordinator
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -213,10 +215,9 @@ func TestRefusedApprovalCanBeAnsweredAgain(t *testing.T) {
 				t.Fatalf("polls after the refusal = %d, want %d", polls, test.polls)
 			}
 
-			// Back at its first width, the dialog has the refused answer's fingerprint again.
 			client.setHook("ReadPane", nil)
-			client.update(func(b *fakeBackend) { b.contents["pane-1"] = approvalPane })
-			commitApproval(state, "pane-1")
+			client.update(func(b *fakeBackend) { b.contents["pane-1"] = narrowPane })
+			commitApprovalScreen(state, "pane-1", "codex", narrowPane)
 			if current := blockedEventID(t, d, "pane-1"); current != eventID {
 				t.Fatalf("event ID changed from %q to %q", eventID, current)
 			}
@@ -230,49 +231,44 @@ func TestRefusedApprovalCanBeAnsweredAgain(t *testing.T) {
 	}
 }
 
-// Claude Code can show the next dialog in the screen update that removes the
-// answered one, so both share one blocked event.
-func TestNextDialogOfABlockedEventTakesItsOwnAnswer(t *testing.T) {
+// showClaudeApproval puts a screen on the pane and polls it.
+func showClaudeApproval(client *fakeBackend, state *State, screen string) *AgentState {
+	client.update(func(b *fakeBackend) { b.contents["pane-1"] = screen })
+	commitApprovalScreen(state, "pane-1", "claude", screen)
+	agent, _ := state.Agent("pane-1")
+	return agent
+}
+
+// Claude Code can show the next dialog of its queue in the screen update that removes
+// the answered one, so the pane has no other status between them.
+func TestNextApprovalOfAQueueTakesItsOwnAnswer(t *testing.T) {
 	client := newFakeBackend()
 	state := NewState(testLogger())
 	d := newTestDispatcher(t, client, state)
-	phases := make(chan string, 4)
+	results := make(chan map[string]any, 4)
 	d.SetBroadcast(func(message any) {
 		if result, ok := message.(map[string]any); ok && result["type"] == "command_result" {
-			phases <- result["phase"].(string)
+			results <- result
 		}
 	})
-	show := func(name string) *AgentState {
-		screen := liveFixture(t, name)
-		client.update(func(b *fakeBackend) { b.contents["pane-1"] = screen })
-		commitApprovalScreen(state, "pane-1", "claude", screen)
-		agent, _ := state.Agent("pane-1")
-		return agent
-	}
-
-	first := show("claude-tool-approval-first")
-	if result := d.Handle(t.Context(), probeResponse(first, 0)); !result.OK {
+	first := showClaudeApproval(client, state, liveFixture(t, "claude-tool-approval-first"))
+	old := probeResponse(first, 0)
+	old.RequestID = "first"
+	if result := d.Handle(t.Context(), old); !result.OK {
 		t.Fatalf("first answer = %+v", result)
 	}
-	if again := d.Handle(t.Context(), probeResponse(first, 2)); again.OK || again.Error != "A different response was already submitted" {
-		t.Fatalf("other answer to the answered dialog = %+v, want a conflict", again)
+	second := showClaudeApproval(client, state, liveFixture(t, "claude-tool-approval-second"))
+	if second.BlockedEventID == first.BlockedEventID {
+		t.Fatal("the next approval has the event ID of the answered one")
 	}
-
-	second := show("claude-tool-approval-second")
-	if second.BlockedEventID != first.BlockedEventID {
-		t.Fatalf("event ID changed from %q to %q", first.BlockedEventID, second.BlockedEventID)
+	if late := d.Handle(t.Context(), old); late.OK {
+		t.Fatalf("late answer to the first approval = %+v, want a refusal", late)
 	}
-	select {
-	case phase := <-phases:
-		if phase != "confirmed" {
-			t.Fatalf("first answer ended as %q, want confirmed", phase)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("first answer was not confirmed by the next dialog")
-	}
+	next := probeResponse(second, 2)
+	next.RequestID = "second"
 	for range 2 {
-		if result := d.Handle(t.Context(), probeResponse(second, 2)); !result.OK {
-			t.Fatalf("answer to the next dialog = %+v", result)
+		if result := d.Handle(t.Context(), next); !result.OK {
+			t.Fatalf("answer to the next approval = %+v", result)
 		}
 	}
 	var keys []any
@@ -281,5 +277,79 @@ func TestNextDialogOfABlockedEventTakesItsOwnAnswer(t *testing.T) {
 	}
 	if want := []any{[]string{"Enter"}, []string{"Down", "Down", "Enter"}}; !reflect.DeepEqual(keys, want) {
 		t.Fatalf("keys = %v, want %v", keys, want)
+	}
+	select {
+	case result := <-results:
+		if result["request_id"] != "first" || result["phase"] != "confirmed" {
+			t.Fatalf("first result = %+v, want the first answer confirmed", result)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("the next approval did not confirm the first answer")
+	}
+}
+
+// A redraw proves no progress: the agent may not have read the first key yet, and a
+// second one could answer the next request.
+func TestRedrawnApprovalTakesNoSecondKey(t *testing.T) {
+	first, second := liveFixture(t, "claude-tool-approval-first"), liveFixture(t, "claude-tool-approval-second")
+	redraw := func(frame, text, replacement string) string {
+		changed := strings.Replace(frame, text, replacement, 1)
+		if changed == frame {
+			t.Fatalf("fixture has no %q", text)
+		}
+		return changed
+	}
+	for name, tc := range map[string]struct{ shown, redrawn string }{
+		"longer queue":      {first, redraw(first, "1 of 2", "1 of 3")},
+		"number comes late": {redraw(first, "1 of 2", "      "), first},
+		"number goes away":  {second, redraw(second, "2 of 2", "      ")},
+		"another wrap":      {first, redraw(first, "confirm to be safe.", "confirm\n │ to be safe.")},
+	} {
+		for _, uncertain := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, uncertain send %t", name, uncertain), func(t *testing.T) {
+				client := newFakeBackend()
+				state := NewState(testLogger())
+				d := newTestDispatcher(t, client, state)
+				if uncertain {
+					client.setHook("SendKeys", func(context.Context, fakeCall) error {
+						return &herdr.OutcomeError{Started: true, Err: context.DeadlineExceeded}
+					})
+				}
+				shown := showClaudeApproval(client, state, tc.shown)
+				if result := d.Handle(t.Context(), probeResponse(shown, 0)); result.OK == uncertain {
+					t.Fatalf("first answer = %+v", result)
+				}
+				redrawn := showClaudeApproval(client, state, tc.redrawn)
+				if redrawn.ApprovalFingerprint == shown.ApprovalFingerprint {
+					t.Fatal("the redraw did not change the fingerprint")
+				}
+				if redrawn.BlockedEventID != shown.BlockedEventID {
+					t.Fatal("the redraw started a new blocked event")
+				}
+				if result := d.Handle(t.Context(), probeResponse(redrawn, 0)); result.OK {
+					t.Fatalf("answer after the redraw = %+v, want a refusal", result)
+				}
+				if sends := client.callsTo("SendKeys"); len(sends) != 1 {
+					t.Fatalf("the approval got %d key sends, want 1: %+v", len(sends), sends)
+				}
+			})
+		}
+	}
+}
+
+// Position 0 is a screen that could not be read as an approval.
+func TestOnlyAHigherApprovalPositionStartsANewEvent(t *testing.T) {
+	state := NewState(testLogger())
+	event := ""
+	for step, next := range []struct {
+		position int
+		newEvent bool
+	}{{0, true}, {2, false}, {2, false}, {0, false}, {1, false}, {0, false}, {3, true}, {1, false}} {
+		state.CommitInventory([]*AgentState{{PaneID: "pane-1", Agent: "claude", Status: "blocked", ApprovalPosition: next.position}}, state.RevisionCounter())
+		agent, _ := state.Agent("pane-1")
+		if (agent.BlockedEventID != event) != next.newEvent {
+			t.Fatalf("step %d, position %d: new event = %t, want %t", step, next.position, !next.newEvent, next.newEvent)
+		}
+		event = agent.BlockedEventID
 	}
 }

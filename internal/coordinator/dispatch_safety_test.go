@@ -76,6 +76,7 @@ func commitApprovalScreen(state *State, paneID, agent, screen string) {
 		Command:             classification.Command,
 		Options:             append([]string(nil), classification.Options...),
 		ApprovalFingerprint: question.ApprovalFingerprint(classification),
+		ApprovalPosition:    question.ApprovalPosition(classification),
 	}}, state.RevisionCounter())
 }
 

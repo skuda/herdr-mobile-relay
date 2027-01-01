@@ -54,6 +54,7 @@ type AgentState struct {
 	Command                      string                 `json:"command,omitempty"`
 	Options                      []string               `json:"options,omitempty"`
 	ApprovalFingerprint          string                 `json:"approval_fingerprint,omitempty"`
+	ApprovalPosition             int                    `json:"-"`
 	Interaction                  *question.Interaction  `json:"interaction,omitempty"`
 	InteractionID                string                 `json:"-"`
 	SessionID                    string                 `json:"-"`
@@ -876,9 +877,21 @@ func (s *State) applyBlockedCycleLocked(agent, existing *AgentState) {
 	}
 	if existing != nil && existing.Status == "blocked" && existing.BlockedEventID != "" {
 		agent.BlockedEventID = existing.BlockedEventID
+		s.followApprovalQueueLocked(agent, existing.ApprovalPosition)
 		return
 	}
 	agent.BlockedEventID = s.newBlockedEventIDLocked()
+}
+
+// followApprovalQueueLocked starts a new blocked event when the next dialog of a queue
+// replaced the answered one without another status between them. Only a higher position
+// proves that: wrapping, focus and the length of the queue change while a dialog is open,
+// and a new event lets the phone answer again.
+func (s *State) followApprovalQueueLocked(agent *AgentState, previous int) {
+	if previous > 0 && agent.ApprovalPosition > previous {
+		agent.BlockedEventID = s.newBlockedEventIDLocked()
+	}
+	agent.ApprovalPosition = max(agent.ApprovalPosition, previous)
 }
 
 func (s *State) newBlockedEventIDLocked() string {
@@ -894,6 +907,7 @@ func clearBlockedDetails(agent *AgentState) {
 	agent.Command = ""
 	agent.Options = nil
 	agent.ApprovalFingerprint = ""
+	agent.ApprovalPosition = 0
 	agent.Interaction = nil
 	agent.InteractionID = ""
 	agent.LiveIdentity = ""
@@ -907,6 +921,7 @@ func copyBlockedDetails(destination, source *AgentState) {
 	destination.Command = source.Command
 	destination.Options = append([]string(nil), source.Options...)
 	destination.ApprovalFingerprint = source.ApprovalFingerprint
+	destination.ApprovalPosition = source.ApprovalPosition
 	destination.Interaction = source.Interaction
 	destination.InteractionID = source.InteractionID
 	destination.LiveIdentity = source.LiveIdentity
@@ -1027,6 +1042,7 @@ func (s *State) CommitAttentionClassification(
 	contentRevision int64,
 	classification question.Classification,
 	liveIdentity string,
+	approvalPosition int,
 ) (*AgentState, int64, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1041,9 +1057,11 @@ func (s *State) CommitAttentionClassification(
 	if classification.Kind == "" {
 		classification.Kind = question.AttentionUnknown
 	}
-	previous := agent.AttentionKind
+	previous, position := agent.AttentionKind, agent.ApprovalPosition
 	agent.LiveIdentity = liveIdentity
 	changed := applyAttentionClassification(agent, classification)
+	agent.ApprovalPosition = approvalPosition
+	s.followApprovalQueueLocked(agent, position)
 	if changed {
 		s.revCounter++
 		rec.revision = s.revCounter
@@ -1085,6 +1103,7 @@ func applyAttentionClassification(
 	agent.Command = classification.Command
 	agent.Options = options
 	agent.ApprovalFingerprint = nextApprovalFingerprint
+	agent.ApprovalPosition = question.ApprovalPosition(classification)
 	agent.Interaction = nextInteraction
 	agent.InteractionID = nextInteractionID
 	return changed

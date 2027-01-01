@@ -1,6 +1,7 @@
 package seqmatch
 
 import (
+	"math/rand/v2"
 	"testing"
 )
 
@@ -137,5 +138,52 @@ func TestMergedAdjacentBlocks(t *testing.T) {
 	}
 	if blocks[0].Size != 3 {
 		t.Errorf("merged size = %d, want 3", blocks[0].Size)
+	}
+}
+
+func TestFindLongestMatchReusesItsScratch(t *testing.T) {
+	rng := rand.New(rand.NewPCG(1, 2))
+	rows := func(n int) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = string(rune('a' + rng.IntN(3)))
+		}
+		return out
+	}
+	// The longest block, then the earliest in a, then the earliest in b.
+	slowest := func(a, b []string, alo, ahi, blo, bhi int) Match {
+		best := Match{A: alo, B: blo}
+		for i := alo; i < ahi; i++ {
+			for j := blo; j < bhi; j++ {
+				k := 0
+				for i+k < ahi && j+k < bhi && a[i+k] == b[j+k] {
+					k++
+				}
+				if k > best.Size {
+					best = Match{A: i, B: j, Size: k}
+				}
+			}
+		}
+		return best
+	}
+	for range 300 {
+		a, b := rows(1+rng.IntN(20)), rows(1+rng.IntN(20))
+		m := NewMatcher(a, b)
+		for range 10 {
+			alo, blo := rng.IntN(len(a)), rng.IntN(len(b))
+			ahi, bhi := alo+rng.IntN(len(a)-alo+1), blo+rng.IntN(len(b)-blo+1)
+			if got, want := m.FindLongestMatch(alo, ahi, blo, bhi), slowest(a, b, alo, ahi, blo, bhi); got != want {
+				t.Fatalf("FindLongestMatch(%d, %d, %d, %d) of %v and %v = %v, want %v", alo, ahi, blo, bhi, a, b, got, want)
+			}
+		}
+	}
+}
+
+func TestFindLongestMatchDoesNotAllocate(t *testing.T) {
+	// A terminal history has thousands of blank rows, and each one matches every blank row of a capture.
+	a, b := make([]string, 2000), make([]string, 300)
+	m := NewMatcher(a, b)
+	if allocs := testing.AllocsPerRun(1, func() { m.FindLongestMatch(0, len(a), 0, len(b)) }); allocs != 0 {
+		t.Errorf("FindLongestMatch made %v allocations, want none", allocs)
 	}
 }

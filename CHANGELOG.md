@@ -5,6 +5,11 @@ project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- The relay uses less processor time and memory while Claude Code and Qoder
+  agents work.
+
 ## [0.30.1] - 2026-12-16
 
 ### Changed

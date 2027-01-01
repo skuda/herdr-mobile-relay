@@ -269,6 +269,7 @@ func TestClaudeApprovalRequestWithUnusualRows(t *testing.T) {
 			"make a # Waiting for 10s make b", 2},
 		"a pipe at the end of a row": {top + " Bash command\n" + dashes + " cat a |\n  wc\n" + dashes + proceed, "cat a | wc", 1},
 		"a dialog that is not known": {top + " Read file\n secrets.txt\n" + dashes + " lines: 1-10\n" + dashes + proceed, "secrets.txt lines: 1-10", 1},
+		"one dashed rule":            {top + " Bash command\n" + dashes + " make\n" + proceed, "make", 1},
 		"no title":                   {top + dashes + " make\n" + dashes + proceed, "make", 1},
 		"a file question that wraps": {top + " Edit file\n" + dashes + " 1 $ rm -rf data\n" + dashes + " Do you want to make this edit to\n state_test.go?\n" + choices,
 			"Do you want to make this edit to state_test.go?", 1},

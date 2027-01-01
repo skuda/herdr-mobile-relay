@@ -185,7 +185,8 @@ func codexIndexThreadName(indexFile, sessionID string) string {
 
 var titleFields = []string{"customTitle", "aiTitle", "title", "summary", "text", "name", "value"}
 
-// The title is the latest title of the highest rank.
+// The title is the latest title of the highest rank. Reading only the end of a
+// transcript relies on "custom-title" having that rank.
 var titleRanks = map[string]int{"summary": 1, "ai-title": 2, "custom-title": 3}
 
 // Only lines with a quoted title type are decoded, or with \u, since a JSON
@@ -195,6 +196,7 @@ var titleLineTokens = [][]byte{[]byte(`"custom-title"`), []byte(`"ai-title"`), [
 const (
 	maxTitleLineBytes = 1024 * 1024
 	titleSampleBytes  = 4096
+	titleTailBytes    = 4 * maxTitleLineBytes // read first, as Claude Code repeats a custom title
 	titleScanIdle     = 10 * cacheTTL
 )
 
@@ -206,7 +208,7 @@ type titleScan struct {
 	mu       sync.Mutex
 	info     os.FileInfo
 	offset   int64
-	skipping bool // the offset is inside a line longer than maxTitleLineBytes
+	skipping bool // ignore the rest of the line at the offset
 	head     []byte
 	tail     []byte
 	name     string
@@ -252,9 +254,19 @@ func (s *titleScan) title(path string) string {
 	if info.Size() <= s.offset {
 		return s.name
 	}
+	fromTail := s.offset == 0 && info.Size() > titleTailBytes
+	if fromTail {
+		s.offset, s.skipping = info.Size()-titleTailBytes, true
+	}
 	// A final line without its newline counts for this refresh only, as the
 	// rest of the line can still change it.
 	pendingName, pendingRank := s.readFrom(f)
+	// Earlier lines can hold a better title, unless the end has a custom one.
+	if fromTail && s.rank < titleRanks["custom-title"] {
+		s.reset()
+		s.info = info
+		pendingName, pendingRank = s.readFrom(f)
+	}
 	if pendingRank > 0 && pendingRank >= s.rank {
 		return pendingName
 	}

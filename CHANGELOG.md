@@ -5,6 +5,13 @@ project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- After a start, the relay now looks for a session's custom name at the end of
+  a long Claude Code transcript first. Before, it read each transcript in full,
+  which took more than a minute with 25 long ones. If you stop the relay during
+  this search, it skips the remaining agents.
+
 ## [0.30.1] - 2026-12-16
 
 ### Changed

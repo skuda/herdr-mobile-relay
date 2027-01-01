@@ -195,8 +195,8 @@ func (p *Poller) poll(ctx context.Context) {
 	hydrateWorkspaceCwds(topology.Workspaces, topology.Tabs, topology.Panes)
 	agents := p.agentsFromTopology(agentPanes, topology.Tabs)
 
-	if p.enrich != nil {
-		p.enrich(ctx, agents)
+	if !p.enrichAgents(ctx, agents) {
+		return
 	}
 
 	_, committed := p.state.CommitPoll(agents, topology.Workspaces, token)
@@ -212,6 +212,16 @@ func (p *Poller) poll(ctx context.Context) {
 	}
 	p.notifyInventoryChange()
 	p.logger.Debug("inventory committed", "agents", len(agents), "topology", p.state.TopologyGeneration())
+}
+
+// enrichAgents reports whether the agents can be committed: a stop leaves some
+// of them without their session or dialog.
+func (p *Poller) enrichAgents(ctx context.Context, agents []*AgentState) bool {
+	if p.enrich == nil {
+		return true
+	}
+	p.enrich(ctx, agents)
+	return ctx.Err() == nil
 }
 
 func (p *Poller) pollFailed(ctx context.Context, message string, err error) {
@@ -371,8 +381,8 @@ func (p *Poller) commitEventTopology(ctx context.Context, topology herdr.Topolog
 		return
 	}
 	agents := p.agentsFromTopology(inventory.Panes, topology.Tabs)
-	if p.enrich != nil {
-		p.enrich(ctx, agents)
+	if !p.enrichAgents(ctx, agents) {
+		return
 	}
 	// Event topology is an independent health source. It may recover the
 	// public poll-health counter, but must not erase a reconciliation retry

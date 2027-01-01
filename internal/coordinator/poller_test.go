@@ -85,6 +85,34 @@ func TestPollerInventoryChangePublishesCurrentState(t *testing.T) {
 	}
 }
 
+// A stop during the enrichment leaves agents without their session or dialog.
+func TestPollerDoesNotCommitAnInterruptedEnrichment(t *testing.T) {
+	client := newFakeBackend()
+	client.panes = []herdr.Pane{{ID: "pane-1", Agent: "codex", Status: "idle"}}
+	for name, commit := range map[string]func(*Poller, context.Context){
+		"poll": (*Poller).poll,
+		"event": func(p *Poller, ctx context.Context) {
+			p.commitEventTopology(ctx, herdr.TopologySnapshot{Panes: client.panes}, p.state.RevisionCounter())
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			state := testState()
+			poller := NewPoller(client, state, time.Second, testLogger())
+			ctx, cancel := context.WithCancel(t.Context())
+			poller.SetEnrich(func(context.Context, []*AgentState) { cancel() })
+			commit(poller, ctx)
+			if agents := state.InventorySnapshot().Agents; len(agents) != 0 {
+				t.Fatalf("interrupted enrichment was committed: %+v", agents)
+			}
+			poller.SetEnrich(func(context.Context, []*AgentState) {})
+			commit(poller, t.Context())
+			if agents := state.InventorySnapshot().Agents; len(agents) != 1 {
+				t.Fatalf("agents = %+v, want pane-1", agents)
+			}
+		})
+	}
+}
+
 func TestPollerReportsStoppedHerdrAndRecovers(t *testing.T) {
 	client := newFakeBackend()
 	client.panes = []herdr.Pane{{ID: "pane-1", Agent: "codex", Status: "idle"}}

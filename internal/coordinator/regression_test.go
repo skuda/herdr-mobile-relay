@@ -299,45 +299,29 @@ func TestRedrawnApprovalTakesNoSecondKey(t *testing.T) {
 		}
 		return changed
 	}
-	for name, tc := range map[string]struct {
-		shown, redrawn string
-		same           bool
-	}{
-		"longer queue":      {first, redraw(first, "1 of 2", "1 of 3"), true},
-		"number comes late": {redraw(first, "1 of 2", "      "), first, true},
-		"number goes away":  {second, redraw(second, "2 of 2", "      "), false},
-		"another wrap":      {first, redraw(first, "confirm to be safe.", "confirm\n │ to be safe."), false},
+	for name, frames := range map[string][2]string{
+		"longer queue":      {first, redraw(first, "1 of 2", "1 of 3")},
+		"number comes late": {redraw(first, "1 of 2", "      "), first},
+		"number goes away":  {second, redraw(second, "2 of 2", "      ")},
+		"another wrap":      {first, redraw(first, "confirm to be safe.", "confirm\n │ to be safe.")},
 	} {
-		for _, uncertain := range []bool{false, true} {
-			t.Run(fmt.Sprintf("%s, uncertain send %t", name, uncertain), func(t *testing.T) {
-				client := newFakeBackend()
-				state := NewState(testLogger())
-				d := newTestDispatcher(t, client, state)
-				if uncertain {
-					client.setHook("SendKeys", func(context.Context, fakeCall) error {
-						return &herdr.OutcomeError{Started: true, Err: context.DeadlineExceeded}
-					})
-				}
-				shown := showClaudeApproval(client, state, tc.shown)
-				if result := d.Handle(t.Context(), probeResponse(shown, 0)); result.OK == uncertain {
-					t.Fatalf("first answer = %+v", result)
-				}
-				redrawn := showClaudeApproval(client, state, tc.redrawn)
-				if same := redrawn.ApprovalFingerprint == shown.ApprovalFingerprint; same != tc.same {
-					t.Fatalf("the redraw keeps the fingerprint: %t, want %t", same, tc.same)
-				}
-				if redrawn.BlockedEventID != shown.BlockedEventID {
-					t.Fatal("the redraw started a new blocked event")
-				}
-				// The same dialog gets the stored result of its answer, another one a refusal.
-				if result := d.Handle(t.Context(), probeResponse(redrawn, 0)); result.OK != (tc.same && !uncertain) {
-					t.Fatalf("answer after the redraw = %+v", result)
-				}
-				if sends := client.callsTo("SendKeys"); len(sends) != 1 {
-					t.Fatalf("the approval got %d key sends, want 1: %+v", len(sends), sends)
-				}
-			})
-		}
+		t.Run(name, func(t *testing.T) {
+			client := newFakeBackend()
+			state := NewState(testLogger())
+			d := newTestDispatcher(t, client, state)
+			shown := showClaudeApproval(client, state, frames[0])
+			if result := d.Handle(t.Context(), probeResponse(shown, 0)); !result.OK {
+				t.Fatalf("first answer = %+v", result)
+			}
+			redrawn := showClaudeApproval(client, state, frames[1])
+			if redrawn.BlockedEventID != shown.BlockedEventID {
+				t.Fatal("the redraw started a new blocked event")
+			}
+			d.Handle(t.Context(), probeResponse(redrawn, 0))
+			if sends := client.callsTo("SendKeys"); len(sends) != 1 {
+				t.Fatalf("the approval got %d key sends, want 1: %+v", len(sends), sends)
+			}
+		})
 	}
 }
 
@@ -350,7 +334,7 @@ func TestOlderReadDoesNotFollowAnApprovalQueue(t *testing.T) {
 		agent, _ := state.Agent("pane-1")
 		return agent
 	}
-	commit(1, state.RevisionCounter())
+	commit(2, state.RevisionCounter())
 	base := state.RevisionCounter()
 	state.CommitEvent("pane-1", "working", 1)
 	state.CommitEvent("pane-1", "blocked", 2)

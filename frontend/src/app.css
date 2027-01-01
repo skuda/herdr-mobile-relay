@@ -758,7 +758,6 @@ textarea { min-height: 6.5rem; resize: vertical; }
 .draft-status { color: var(--muted); font-size: .7rem; margin: 0 .75rem .25rem; }
 .quick-actions { border-top: 1px solid var(--border); padding: .55rem; }
 .quick-actions .button { flex: 1; }
-.approval-choices .button { flex-basis: auto; }
 .term-keys { align-items: center; border-top: 1px solid var(--border); display: flex; gap: .2rem; padding: .4rem .35rem; position: relative; }
 .key-strip { flex: 1; gap: inherit; min-width: 0; overflow-x: auto; scrollbar-width: none; }
 .key-strip::-webkit-scrollbar { display: none; }
@@ -1093,7 +1092,9 @@ textarea { min-height: 6.5rem; resize: vertical; }
 }
 
 /* Approval choices wrap instead of being cut, and each row fills the card. */
-.agent-actions .button { flex: 1 1 auto; }
-.agent-actions .button, .approval-choices .button { min-width: 0; overflow-wrap: anywhere; white-space: normal; }
+.agent-actions .button { flex-grow: 1; }
+.agent-actions .button, .approval-choices .button { animation: fresh-choice .5s; flex-basis: auto; min-width: 0; overflow-wrap: anywhere; white-space: normal; }
+/* The buttons of the next dialog ignore a tap that began on the last one. */
+@keyframes fresh-choice { from, to { pointer-events: none; } }
 /* A question or an approval answered from its card is shown whole. */
 .prompt-preview.prompt-full { display: block; }

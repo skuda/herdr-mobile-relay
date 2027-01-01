@@ -2,7 +2,7 @@
   import { onDestroy } from 'svelte';
   import Button from '$components/ui/Button.svelte';
   import KeyboardIcon from '$components/ui/KeyboardIcon.svelte';
-  import { approvalButtonVariant, approvalKey, approvalOptions, questionInteraction } from '$lib/agents';
+  import { approvalButtonVariant, approvalOptions, questionInteraction } from '$lib/agents';
   import { relayStore } from '$lib/store';
   import { AppReloadHeld, importOrReload } from '$lib/updates';
   import type { Agent } from '$lib/types';
@@ -26,10 +26,10 @@
   {/await}
 {:else if options.length}
   <div class="quick-actions approval-choices" aria-label="Approval choices">
-    {#each options as option, index (`${approvalKey(agent)}:${index}:${option}`)}
+    {#each options as option, index (`${agent.event_id}:${index}:${option}`)}
       <Button disabled={responding || blocked}
         variant={approvalButtonVariant(option, index, options.length)}
-        onpress={() => { if (!readOnly && !responding && !blocked) relayStore.respond(agent, index, options.length, option); }}
+        onclick={() => { if (!readOnly && !responding && !blocked) relayStore.respond(agent, index, options.length, option); }}
       >{option}</Button>
     {/each}
   </div>

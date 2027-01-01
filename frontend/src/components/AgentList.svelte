@@ -14,7 +14,6 @@
     agentStatusMarks,
     agentStatusSinceAt,
     approvalButtonVariant,
-    approvalKey,
     approvalOptions,
     homeAgentLabel,
     hostLabel,
@@ -451,7 +450,7 @@
                   size="sm"
                   disabled={!inventoryReady}
                   title={!inventoryReady ? 'Agent controls are unavailable until Herdr inventory recovers.' : undefined}
-                  onpress={() => quickAnswer(agent, interaction, Number.isInteger(option.index) ? option.index : position)}
+                  onclick={() => quickAnswer(agent, interaction, Number.isInteger(option.index) ? option.index : position)}
                 >{option.label}</Button>
               {/each}
               <Button variant="secondary" size="sm" onclick={() => onopen(agent)}>More…</Button>
@@ -460,13 +459,13 @@
                 {interaction.kind === 'multi_select' ? 'Choose options' : 'Choose answer'} ({interaction.options.length})
               </Button>
             {:else}
-              {#each options as option, index (`${approvalKey(agent)}:${index}:${option}`)}
+              {#each options as option, index (`${agent.event_id}:${index}:${option}`)}
                 <Button
                   variant={approvalButtonVariant(option, index, options.length)}
                   size="sm"
                   disabled={!inventoryReady}
                   title={!inventoryReady ? 'Agent controls are unavailable until Herdr inventory recovers.' : undefined}
-                  onpress={() => respond(agent, index, options.length, option)}
+                  onclick={() => respond(agent, index, options.length, option)}
                 >{option}</Button>
               {/each}
             {/if}

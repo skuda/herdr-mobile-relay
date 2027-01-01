@@ -9,17 +9,12 @@ project follows [Semantic Versioning](https://semver.org/).
 
 - When Claude Code asks for several approvals in a row, the phone can answer the
   later ones too. They failed with "A different response was already submitted".
-- Two Claude Code approvals that differ only near the top of a tall dialog are
-  no longer taken for the same one.
 - A Claude Code approval shows what it asks for: the tool and its input, or the
-  shell command with all its rows. The card showed at most three rows, and of a
-  wrapped command only the last one. A request that is too long for the card
-  ends with "…".
-- In a named session, a Claude Code approval no longer shows the session name as
-  its request. Choices that wrap on a narrow screen show their whole text, and a
-  web fetch approval has its buttons.
-- In the Terminal view, a long path in an approval choice wraps. It could push
-  the other choices off the screen.
+  whole shell command. The card showed at most three rows, of a wrapped command
+  only the last one, and in a named session the session name.
+- Claude Code choices that wrap on a narrow screen show their whole text, a long
+  path no longer pushes the other choices off the Terminal view, and a web fetch
+  approval has its buttons.
 - A tap that starts on one approval, or on a one-tap answer of a question card,
   no longer answers the next one when the dialog changes under your finger.
 - After **Resize Session** changed how an approval dialog wrapped, a refused

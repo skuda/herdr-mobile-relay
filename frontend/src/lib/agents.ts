@@ -171,11 +171,6 @@ export function approvalOptions(agent: Partial<Agent> | null | undefined): strin
   return options.length >= 2 ? options : [];
 }
 
-/** Keys the choices by their dialog, so the next dialog gets new buttons. */
-export function approvalKey(agent: Partial<Agent>): string {
-  return `${agent.event_id || ''}:${agent.approval_fingerprint || ''}`;
-}
-
 export function approvalButtonTone(option: string, index: number, total: number): 'approve' | 'trust' | 'deny' {
   const value = normalizeInlineText(option).toLowerCase();
   if (index === total - 1 || /\b(no|deny|reject|cancel|exit)\b/.test(value)) return 'deny';

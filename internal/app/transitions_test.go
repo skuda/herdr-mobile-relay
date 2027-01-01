@@ -385,7 +385,9 @@ func TestBlockedTransitionFollowsTheNextApprovalOfAQueue(t *testing.T) {
 	}}, s.state.RevisionCounter())
 	first, _ := s.state.Agent("pane-1")
 	s.transitionEnrich = func(_ context.Context, agent *coordinator.AgentState) {
-		agent.ApprovalFingerprint, agent.ApprovalPosition = "second", 2
+		setAgentAttention(s.state, agent, question.Classification{
+			Kind: question.AttentionApproval, Options: agent.Options, ApprovalIdentity: "second", ApprovalPosition: 2,
+		})
 	}
 	s.handleTransition(t.Context(), "pane-1", "claude", "relay", "blocked", s.state.Revision("pane-1"), time.Now().UnixMilli())
 

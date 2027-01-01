@@ -103,6 +103,26 @@ func TestResolveAgentSessionName(t *testing.T) {
 	}
 }
 
+// A stop must not wait for the transcripts of the remaining agents.
+func TestEnrichAgentsStopsBetweenAgents(t *testing.T) {
+	s, backend, _, _ := newProbeServer(t, false)
+	s.sessions = session.NewResolverWithReader(t.TempDir(), nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	backend.history = func(context.Context) error {
+		cancel()
+		return nil
+	}
+	agents := []*coordinator.AgentState{
+		{PaneID: "pane-1", Agent: "claude", Session: "s1", Status: "blocked"},
+		{PaneID: "pane-2", Agent: "claude", Session: "s2"},
+	}
+	s.enrichAgents(ctx, agents)
+	if agents[0].SessionID != "s1" || agents[1].SessionID != "" {
+		t.Fatalf("session IDs = %q, %q, want only the first agent enriched", agents[0].SessionID, agents[1].SessionID)
+	}
+}
+
 // A whitespace-only session value is what herdr reports for a pane with no
 // real session yet - not the same as an empty string, but every other
 // consumer (Reader.ReadLatest, latestConversationResponse, the activity backfill

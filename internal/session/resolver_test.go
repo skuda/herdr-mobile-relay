@@ -798,11 +798,12 @@ func claudeTitleAfterExpiry(r *Resolver) string {
 	return r.SessionName("claude", "/work", "s1")
 }
 
+var transcriptFiller = `{"type":"user","message":{"role":"user","content":"` + strings.Repeat("x", 6000) + `"}}` + "\n"
+
 // titledTranscript puts a summary between two lines of 6000 filler bytes, away from the
 // first and last 4 KiB of the file.
 func titledTranscript(title string) string {
-	filler := `{"type":"user","message":{"role":"user","content":"` + strings.Repeat("x", 6000) + `"}}` + "\n"
-	return filler + `{"type":"summary","summary":"` + title + `"}` + "\n" + filler
+	return transcriptFiller + `{"type":"summary","summary":"` + title + `"}` + "\n" + transcriptFiller
 }
 
 func TestClaudeTitleAppendedAfterEarlierRead(t *testing.T) {
@@ -1026,6 +1027,99 @@ func TestClaudeTitleWithEscapedType(t *testing.T) {
 
 	if got := NewResolver(home).SessionName("claude", "/work", "s1"); got != "Escaped" {
 		t.Fatalf("session name = %q, want %q", got, "Escaped")
+	}
+}
+
+// longTranscript puts a line before and a line after more filler than the part
+// of a transcript that is read first.
+func longTranscript(before, after string) string {
+	return before + "\n" + strings.Repeat(transcriptFiller, titleTailBytes/len(transcriptFiller)+2) + after + "\n"
+}
+
+func TestClaudeTitleOfLongTranscript(t *testing.T) {
+	const (
+		oldTitle = `{"type":"custom-title","customTitle":"Old name"}`
+		newTitle = `{"type":"custom-title","customTitle":"New name"}`
+		aiTitle  = `{"type":"ai-title","aiTitle":"Generated title"}`
+		message  = `{"type":"user","message":{"role":"user","content":"hello"}}`
+	)
+	for name, test := range map[string]struct{ before, after, want, afterAITitle string }{
+		"the last custom title wins":                  {oldTitle, newTitle, "New name", "New name"},
+		"an early custom title beats a late AI title": {oldTitle, aiTitle, "Old name", "Old name"},
+		"an early AI title is found":                  {aiTitle, message, "Generated title", "Generated title"},
+		"no title":                                    {message, message, "", "Generated title"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			home := t.TempDir()
+			path := claudeTranscriptPath(home)
+			appendTranscript(t, path, longTranscript(test.before, test.after))
+			r := NewResolver(home)
+			if got := r.SessionName("claude", "/work", "s1"); got != test.want {
+				t.Fatalf("title = %q, want %q", got, test.want)
+			}
+			appendTranscript(t, path, aiTitle+"\n"+message+"\n")
+			if got := claudeTitleAfterExpiry(r); got != test.afterAITitle {
+				t.Fatalf("title after an AI title = %q, want %q", got, test.afterAITitle)
+			}
+			appendTranscript(t, path, `{"type":"custom-title","customTitle":"Renamed"}`+"\n")
+			if got := claudeTitleAfterExpiry(r); got != "Renamed" {
+				t.Fatalf("title after a rename = %q, want %q", got, "Renamed")
+			}
+		})
+	}
+}
+
+func TestClaudeTitleOnFinalLineOfLongTranscript(t *testing.T) {
+	home := t.TempDir()
+	path := claudeTranscriptPath(home)
+	appendTranscript(t, path, longTranscript("", `{"type":"custom-title","customTitle":"Old name"}`)+
+		`{"type":"custom-title","customTitle":"New name"}`)
+
+	r := NewResolver(home)
+	if got := r.SessionName("claude", "/work", "s1"); got != "New name" {
+		t.Fatalf("without the newline = %q, want %q", got, "New name")
+	}
+	appendTranscript(t, path, "x\n")
+	if got := claudeTitleAfterExpiry(r); got != "Old name" {
+		t.Fatalf("after the line became invalid = %q, want %q", got, "Old name")
+	}
+}
+
+// The end of the transcript can start inside a line whose text looks like a title.
+func TestClaudeTitleIgnoresTheRestOfACutLine(t *testing.T) {
+	home := t.TempDir()
+	record := `{"type":"custom-title","customTitle":"Inside a message"}` + "\n"
+	appendTranscript(t, claudeTranscriptPath(home), longTranscript(`{"type":"summary","summary":"Real title"}`, "")+
+		`{"type":"user","message":{"role":"user","content":"`+record+strings.Repeat("y", titleTailBytes-len(record)))
+
+	if got := NewResolver(home).SessionName("claude", "/work", "s1"); got != "Real title" {
+		t.Fatalf("title = %q, want %q", got, "Real title")
+	}
+}
+
+func TestClaudeTitleDoesNotReadAWholeLongTranscript(t *testing.T) {
+	home := t.TempDir()
+	path := claudeTranscriptPath(home)
+	appendTranscript(t, path, `{"type":"custom-title","customTitle":"Old name"}`+"\n")
+	// The hole takes no disk space, but it takes minutes to read.
+	if err := os.Truncate(path, 4<<40); err != nil {
+		t.Skipf("no sparse file: %v", err)
+	}
+	appendTranscript(t, path, "\n"+`{"type":"custom-title","customTitle":"New name"}`+"\n")
+
+	title := make(chan string, 1)
+	go func() { title <- NewResolver(home).SessionName("claude", "/work", "s1") }()
+	select {
+	case got := <-title:
+		if got != "New name" {
+			t.Fatalf("title = %q, want %q", got, "New name")
+		}
+	case <-time.After(20 * time.Second):
+		if err := os.Truncate(path, 0); err != nil { // ends the read
+			t.Fatal(err)
+		}
+		<-title
+		t.Fatal("the title of a long transcript took more than 20 s")
 	}
 }
 

@@ -304,6 +304,32 @@ func projectContextForAgent(agent *coordinator.AgentState) conversation.ProjectC
 	})
 }
 
+func (s *Server) enrichAgents(ctx context.Context, agents []*coordinator.AgentState) {
+	s.enrichPiSessions(ctx, agents)
+	s.enrichRegistrySessions(ctx, agents)
+	s.enrichKimiSessions(ctx, agents)
+	for _, a := range agents {
+		if ctx.Err() != nil {
+			return
+		}
+		s.resolveAgentSessionName(a)
+		if a.Status != "blocked" {
+			continue
+		}
+		readCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		read, err := s.herdrC.ReadPane(readCtx, a.PaneID, 80, "ansi")
+		cancel()
+		if err != nil {
+			s.recordSafeError("blocked pane enrichment failed", err)
+			s.logger.Warn("blocked pane enrichment failed", "pane_id", a.PaneID, "error", err)
+			setAgentAttention(s.state, a, unknownPaneClassification())
+			continue
+		}
+		content := string(read.Content)
+		s.setNativeAttention(a, question.Classify(content, a.Agent), content)
+	}
+}
+
 func (s *Server) resolveAgentSessionName(agent *coordinator.AgentState) {
 	if agent == nil {
 		return
@@ -462,28 +488,7 @@ func (s *Server) Run(ctx context.Context) error {
 
 	s.setInventoryPublisher(ctx)
 
-	s.poller.SetEnrich(func(ctx context.Context, agents []*coordinator.AgentState) {
-		s.enrichPiSessions(ctx, agents)
-		s.enrichRegistrySessions(ctx, agents)
-		s.enrichKimiSessions(ctx, agents)
-		for _, a := range agents {
-			s.resolveAgentSessionName(a)
-			if a.Status != "blocked" {
-				continue
-			}
-			readCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-			read, err := s.herdrC.ReadPane(readCtx, a.PaneID, 80, "ansi")
-			cancel()
-			if err != nil {
-				s.recordSafeError("blocked pane enrichment failed", err)
-				s.logger.Warn("blocked pane enrichment failed", "pane_id", a.PaneID, "error", err)
-				setAgentAttention(s.state, a, unknownPaneClassification())
-				continue
-			}
-			content := string(read.Content)
-			s.setNativeAttention(a, question.Classify(content, a.Agent), content)
-		}
-	})
+	s.poller.SetEnrich(s.enrichAgents)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /health", s.handleHealth)

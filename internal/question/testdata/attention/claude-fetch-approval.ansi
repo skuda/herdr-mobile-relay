@@ -1,0 +1,22 @@
+
+[94m──────────────────────────────────────────────
+ [1mFetch     [0;2m[37mctrl+x r to report unwanted prompt[0m
+[2m[37m Claude wants to fetch content from[0m
+[2m[37m example.com[0m
+
+[37m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+ [39murl: https://example.com/docs/page
+ prompt: title
+[37m╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
+
+[39m Do you want to allow Claude to fetch this
+ content?
+ [94m❯ [2m[37m1. [0m[94mYes[39m
+   [2m[37m2. [0mYes, and don't ask again for
+      [1mexample.com[0m
+   [2m[37m3. [0mNo, and tell Claude what to do
+      differently
+
+ [2m[37menter to confirm · esc to cancel[0m
+[37m────────────────────────────────── lab-chief ─
+

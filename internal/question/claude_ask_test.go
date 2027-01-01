@@ -210,10 +210,10 @@ func TestPlanClaudeAskAnswers(t *testing.T) {
 
 func TestClaudeNamedSessionApproval(t *testing.T) {
 	frame := attentionFixture(t, "claude-named-session-approval.ansi")
-	// latestApprovalMenu reads a label from its numbered row, so a wrapped option keeps its first line.
 	want := []string{
 		"Yes",
-		"Yes, and always allow access to /home/user/code/notes-app/examples/project-template",
+		"Yes, and always allow access to /home/user/code/notes-app/examples/project-template " +
+			"local/sample-workspace/documents/drafts/2026/december/notes-- from this project",
 		"Yes, and switch to auto mode · auto mode handles these prompts for you",
 		"No",
 	}
@@ -229,21 +229,44 @@ func TestClaudeNamedSessionApproval(t *testing.T) {
 	}
 }
 
-// The request of this dialog is more than 16 rows above its choices.
-func TestTallClaudeApprovalFingerprintCoversTheRequest(t *testing.T) {
-	frame := attentionFixture(t, "claude-tool-approval-second.ansi")
-	other := strings.Replace(frame, `"mail"`, `"inbox"`, 1)
-	if other == frame {
-		t.Fatal("fixture has no search value")
+func TestClaudeApprovalShowsItsRequestAndWholeLabels(t *testing.T) {
+	for _, tc := range []struct {
+		fixture, command string
+		options          []string
+	}{
+		{"claude-tool-approval-first", `lab-dns — DNS records Tool: (MCP) zone: "lab.example" search: "inbox"`,
+			[]string{"Yes", "Yes, and don't ask again for this tool in this project", "No"}},
+		{"claude-fetch-approval", "Claude wants to fetch content from example.com url: https://example.com/docs/page prompt: title",
+			[]string{"Yes", "Yes, and don't ask again for example.com", "No, and tell Claude what to do differently"}},
+		{"claude-create-file-approval", "Do you want to create lab-file.txt?",
+			[]string{"Yes", "Yes, and switch to accept edits (auto-approve file edits and common file commands) for this session (shift+tab)", "No"}},
+	} {
+		got := Classify(attentionFixture(t, tc.fixture+".ansi"), "claude")
+		if got.Kind != AttentionApproval || got.Command != tc.command || !reflect.DeepEqual(got.Options, tc.options) {
+			t.Errorf("%s: kind %q, command %q, options %q", tc.fixture, got.Kind, got.Command, got.Options)
+		}
 	}
+}
+
+// The request of this dialog and its "2 of 2" are more than 16 rows above its choices.
+func TestTallClaudeApprovalFingerprintCoversTheDialog(t *testing.T) {
+	frame := attentionFixture(t, "claude-tool-approval-second.ansi")
 	live := func(text, agent string) Classification {
 		classification, _ := ClassifyLive(text, agent)
 		return classification
 	}
-	for name, classify := range map[string]func(string, string) Classification{"pane": Classify, "screen": live} {
-		got, changed := ApprovalFingerprint(classify(frame, "claude")), ApprovalFingerprint(classify(other, "claude"))
-		if got == "" || changed == "" || got == changed {
-			t.Errorf("%s: fingerprints of two requests = %q and %q, want two", name, got, changed)
+	for name, other := range map[string]string{
+		"another request":        strings.Replace(frame, `"mail"`, `"inbox"`, 1),
+		"the same request again": strings.Replace(frame, "2 of 2", "1 of 2", 1),
+	} {
+		if other == frame {
+			t.Fatalf("%s: fixture row not found", name)
+		}
+		for reader, classify := range map[string]func(string, string) Classification{"pane": Classify, "screen": live} {
+			got, changed := ApprovalFingerprint(classify(frame, "claude")), ApprovalFingerprint(classify(other, "claude"))
+			if got == "" || changed == "" || got == changed {
+				t.Errorf("%s, %s: fingerprints %q and %q, want two", name, reader, got, changed)
+			}
 		}
 	}
 }

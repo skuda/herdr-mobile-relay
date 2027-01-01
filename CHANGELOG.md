@@ -12,6 +12,10 @@ project follows [Semantic Versioning](https://semver.org/).
   submitted".
 - Two Claude Code approvals that differ only near the top of a tall dialog are
   no longer taken for the same one.
+- Claude Code approvals show their request again in a named session, instead of
+  the session name, and an approval of an MCP tool or a web fetch shows its
+  input. Choices that wrap on a narrow screen show their whole text, and a web
+  fetch approval has its buttons.
 - After **Resize Session** changed how an approval dialog wrapped, a refused
   answer could stop you from answering again with "A different response was
   already submitted". You can now answer again if the refused answer sent no

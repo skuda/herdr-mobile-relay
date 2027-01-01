@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/0cv/herdr-mobile-relay/internal/agentkind"
 	"github.com/0cv/herdr-mobile-relay/internal/slashcmd"
@@ -135,13 +136,7 @@ func Classify(text, agent string) Classification {
 			command := dialog.command
 			summaryLines := approvalSummaryLines(p, kind)
 			if command == "" {
-				commandLines := summaryLines
-				if kind == agentkind.Claude {
-					if bash := claudeBashCommand(p.trimmed()); bash != nil {
-						commandLines = bash
-					}
-				}
-				command = approvalCommand(commandLines)
+				command = approvalCommand(summaryLines)
 			}
 			return Classification{
 				Kind:           AttentionApproval,
@@ -167,6 +162,39 @@ func Classify(text, agent string) Classification {
 		Kind:   AttentionUnknown,
 		Prompt: textutil.Compact(paneSummary(p), 500),
 	}
+}
+
+// claudeApprovalCommand names the request of the dialog between start and its choices.
+func claudeApprovalCommand(lines []string, start, menu int) string {
+	if bash := claudeBashCommand(lines); bash != nil {
+		return approvalCommand(bash)
+	}
+	dialog := lines[start:menu]
+	if tool := claudeToolRequest(dialog); tool != "" {
+		return tool
+	}
+	return approvalCommand(dialog)
+}
+
+// claudeToolRequest returns the rows between the title and the second dashed rule
+// of a "Tool use" or "Fetch" dialog: the tool and its input.
+func claudeToolRequest(dialog []string) string {
+	if len(dialog) == 0 || !strings.HasPrefix(dialog[0], "Tool use") && !strings.HasPrefix(dialog[0], "Fetch") {
+		return ""
+	}
+	var request []string
+	rules := 0
+	for _, line := range dialog[1:] {
+		if line == "" {
+			continue
+		}
+		if !chromePattern.MatchString(line) {
+			request = append(request, line)
+		} else if rules++; rules == 2 {
+			return strings.Join(request, " ")
+		}
+	}
+	return ""
 }
 
 // claudeBashCommand returns the lines of the latest "Bash command" dialog up to
@@ -301,6 +329,9 @@ func detectApproval(p *pane, kind string) (approvalDialog, bool) {
 		return approvalDialog{}, false
 	}
 	menuEnd := rows[len(rows)-1].line
+	if kind == agentkind.Claude {
+		menuEnd = joinClaudeLabels(menuLines, rows)
+	}
 	isHermes := kind == agentkind.Hermes
 	focus := 0
 	if isHermes {
@@ -326,16 +357,16 @@ func detectApproval(p *pane, kind string) (approvalDialog, bool) {
 	if !approvalHeader(kind, header) {
 		return approvalDialog{}, false
 	}
-	tail, sourceStart := menuLines, headerStart
+	tail, sourceStart, command := menuLines, headerStart, ""
 	if kind == agentkind.Claude {
+		dialogStart := headerStart
+		if rule := lastLineMatching(lines[:rows[0].line], pureRule); rule > latestCompleted {
+			dialogStart = rule + 1
+		}
+		command = claudeApprovalCommand(lines, dialogStart, rows[0].line)
 		// A tall dialog shows its request above the header rows. The fingerprint has to cover
 		// it, or an answer could go to another request.
-		for i := rows[0].line - 1; i > latestCompleted; i-- {
-			if pureRule.MatchString(lines[i]) {
-				sourceStart = min(sourceStart, i+1)
-				break
-			}
-		}
+		sourceStart = min(sourceStart, dialogStart)
 		// A named session's input rule and task panel can end the screen below the dialog.
 		tail = menuLines[:claudeLiveEnd(lines)]
 	}
@@ -353,6 +384,7 @@ func detectApproval(p *pane, kind string) (approvalDialog, bool) {
 	return approvalDialog{
 		options: options,
 		focus:   focus,
+		command: command,
 		source:  strings.Join(menuLines[sourceStart:rows[len(rows)-1].line+1], "\n"),
 	}, true
 }
@@ -580,6 +612,26 @@ func latestApprovalMenu(lines []string) []approvalMenuRow {
 	return nil
 }
 
+// joinClaudeLabels adds the rows that a narrow screen wraps a label to, and returns
+// the last row of the menu. Other agents put descriptions there.
+func joinClaudeLabels(lines []string, rows []approvalMenuRow) int {
+	end := -1
+	for i := range rows {
+		row := &rows[i]
+		end = row.line
+		text := menuPattern.FindStringSubmatch(lines[end])[3]
+		indent := utf8.RuneCountInString(lines[end]) - utf8.RuneCountInString(text)
+		for _, line := range lines[end+1:] {
+			if line == "" || len(line)-len(strings.TrimLeft(line, " ")) != indent {
+				break
+			}
+			end++
+			row.label = textutil.Compact(row.label+" "+line, 500)
+		}
+	}
+	return end
+}
+
 func approvalContinuation(line string) bool {
 	lower := strings.ToLower(line)
 	return strings.HasPrefix(line, " ") ||
@@ -620,6 +672,7 @@ func approvalHeader(kind, header string) bool {
 				(strings.Contains(lower, "create") ||
 					strings.Contains(lower, "edit") ||
 					strings.Contains(lower, "delete") ||
+					strings.Contains(lower, "fetch") ||
 					strings.Contains(lower, "run")) ||
 			strings.Contains(lower, "allow") &&
 				(strings.Contains(lower, "permission") ||

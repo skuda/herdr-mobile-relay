@@ -254,7 +254,7 @@ func TestClaudeApprovalShowsItsRequestAndWholeLabels(t *testing.T) {
 }
 
 func TestClaudeApprovalRequestWithUnusualRows(t *testing.T) {
-	const top, dashes, choices = "────────\n", "╌╌╌╌╌╌╌╌\n", " ❯ 1. Yes\n   2. No"
+	const top, dashes, choices = "────────────────────────\n", "╌╌╌╌╌╌╌╌\n", " ❯ 1. Yes\n   2. No"
 	const proceed = " Do you want to proceed?\n" + choices
 	for name, tc := range map[string]struct {
 		screen, command string
@@ -266,6 +266,8 @@ func TestClaudeApprovalRequestWithUnusualRows(t *testing.T) {
 			"rm -rf data", 1},
 		"a command row like a finished turn": {top + " Bash command    2 of 2\n" + dashes + " make a\n # Waiting for 10s\n make b\n" + dashes + proceed,
 			"make a # Waiting for 10s make b", 2},
+		"a pipe at the end of a row": {top + " Bash command\n" + dashes + " cat a |\n  wc\n" + dashes + proceed, "cat a | wc", 1},
+		"a dialog that is not known": {top + " Read file\n secrets.txt\n" + dashes + " lines: 1-10\n" + dashes + proceed, "secrets.txt lines: 1-10", 1},
 		"a file question that wraps": {top + " Edit file\n" + dashes + " 1 $ rm -rf data\n" + dashes + " Do you want to make this edit to\n state_test.go?\n" + choices,
 			"Do you want to make this edit to state_test.go?", 1},
 		"an earlier dialog": {top + " Bash command    3 of 3\n" + dashes + " ls\n" + dashes + "● Done\n" + top + " Bash command\n" + dashes + " make\n" + dashes + proceed,
@@ -280,12 +282,14 @@ func TestClaudeApprovalRequestWithUnusualRows(t *testing.T) {
 			t.Errorf("%s: kind %q, command %q, position %d, want %q, %d", name, got.Kind, got.Command, got.ApprovalPosition, tc.command, tc.position)
 		}
 	}
-	long := strings.Repeat("word ", 80) + "&& rm -rf data"
-	if got := Classify(top+" Bash command\n"+dashes+" "+long+"\n"+dashes+proceed, "claude").Command; len(got) <= 400 {
-		t.Errorf("the phone cannot see that this request was cut: %d characters", len(got))
+	long := "echo " + strings.Repeat("a", 395) + " && rm -rf data" // its character 401 is a space
+	if got := Classify(top+" Bash command\n"+dashes+" "+long+"\n"+dashes+proceed, "claude").Command; len(strings.TrimSpace(got)) <= 400 {
+		t.Errorf("the phone cannot see that this request was cut: %q", got)
 	}
-	if got := Classify(top+" Bash command\n make\n"+proceed+"\n      ✔ Deployment complete", "claude"); got.Kind == AttentionApproval {
-		t.Errorf("newer output is read as part of a choice: %q", got.Options)
+	for _, row := range []string{">", "✔ Done", "Done"} {
+		if got := Classify(top+" Bash command\n make\n"+proceed+"\n      "+row, "claude"); got.Kind == AttentionApproval {
+			t.Errorf("newer output %q is read as part of a choice: %q", row, got.Options)
+		}
 	}
 }
 
@@ -302,6 +306,9 @@ func TestClaudeApprovalFingerprintCoversTheDialogOnly(t *testing.T) {
 	shown := fingerprint("", "")
 	if got := fingerprint(`"inbox"`, `"mail"`); got == shown {
 		t.Error("another request has the same fingerprint")
+	}
+	if got := fingerprint("1 of 2", "2 of 2"); got == shown {
+		t.Error("the same request again has the same fingerprint")
 	}
 	if got := fingerprint("1 of 2", "1 of 3"); got != shown {
 		t.Error("a longer queue changes the fingerprint")

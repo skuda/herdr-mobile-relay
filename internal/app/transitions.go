@@ -137,9 +137,6 @@ func (s *Server) transitionBlocked(
 		}
 		agentState = persisted
 		blockedEventID = persisted.BlockedEventID
-		if !transitionCurrent() {
-			return
-		}
 		classifiedAttentionRevision = attentionRevision
 	}
 	classifiedCurrent := func() bool {

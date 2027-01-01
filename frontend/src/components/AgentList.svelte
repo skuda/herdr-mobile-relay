@@ -459,7 +459,7 @@
                 {interaction.kind === 'multi_select' ? 'Choose options' : 'Choose answer'} ({interaction.options.length})
               </Button>
             {:else}
-              {#each options as option, index (`${agent.event_id}:${index}:${option}`)}
+              {#each options as option, index (`${agent.event_id}:${agent.approval_fingerprint}:${index}:${option}`)}
                 <Button
                   variant={approvalButtonVariant(option, index, options.length)}
                   size="sm"

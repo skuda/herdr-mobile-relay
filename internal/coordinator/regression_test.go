@@ -347,7 +347,7 @@ func TestOlderReadDoesNotFollowAnApprovalQueue(t *testing.T) {
 	}
 }
 
-// Position 0 is a screen that could not be read as an approval.
+// Position 0 is a screen without an approval, or one whose top was not read.
 func TestOnlyAHigherApprovalPositionStartsANewEvent(t *testing.T) {
 	state := NewState(testLogger())
 	event := ""

@@ -19,7 +19,7 @@ Classify: {Kind:approval Prompt:touch lab-alpha-one.txt && ls -la lab-alpha-one.
       mode handles these prompts for you
    4. No}
 Classify.Interaction: nil
-ApprovalFingerprint: "287ef91db333fcb3582da38e946605f6f455f17b9fe8a22fbdb20cfab39c5d6c"
+ApprovalFingerprint: "2cc2848c40751a1a676fe23999b03a9930dd51ba546f3f7b9f64b2fa07a4fc8d"
 === claude-bash-approval agent=hermes
 LayoutHint: false
 Parse: nil
@@ -53,4 +53,4 @@ Classify: {Kind:approval Prompt:touch lab-alpha-one.txt && ls -la lab-alpha-one.
       mode handles these prompts for you
    4. No}
 Classify.Interaction: nil
-ApprovalFingerprint: "287ef91db333fcb3582da38e946605f6f455f17b9fe8a22fbdb20cfab39c5d6c"
+ApprovalFingerprint: "2cc2848c40751a1a676fe23999b03a9930dd51ba546f3f7b9f64b2fa07a4fc8d"

@@ -26,7 +26,7 @@ Classify: {Kind:approval Prompt:PreToolUse:mcp__lab-dns__dns_records requires co
       tool in this project
    3. No}
 Classify.Interaction: nil
-ApprovalFingerprint: "3be55a3c7e562c5978eb41f762e06ad7f0c09cedea78fd698c57f52096583aa9"
+ApprovalFingerprint: "e58aea0d5d26a08e5b798fd188ea1459c4b9ba36ab676ecbfc4203d8f8cb7bc4"
 === claude-tool-approval-first agent=hermes
 LayoutHint: false
 Parse: nil
@@ -67,4 +67,4 @@ Classify: {Kind:approval Prompt:PreToolUse:mcp__lab-dns__dns_records requires co
       tool in this project
    3. No}
 Classify.Interaction: nil
-ApprovalFingerprint: "3be55a3c7e562c5978eb41f762e06ad7f0c09cedea78fd698c57f52096583aa9"
+ApprovalFingerprint: "e58aea0d5d26a08e5b798fd188ea1459c4b9ba36ab676ecbfc4203d8f8cb7bc4"

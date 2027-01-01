@@ -322,7 +322,7 @@ for (const view of ['approval card', 'Terminal view', 'question card'] as const)
   test(`a press that began on one dialog does not answer the next: ${view}`, async ({ page, browserName }) => {
     const question = view === 'question card';
     const dialog = (position: number) => ({
-      pane_id: 'w1:p1', status: 'blocked', project: 'Queue', agent: 'claude', event_id: `event-${position}`,
+      pane_id: 'w1:p1', status: 'blocked', project: 'Queue', agent: 'claude', event_id: `event-${Math.floor(position / 2)}`, approval_fingerprint: `dialog-${position}`,
       ...(question ? {
         attention_kind: 'question', options: [],
         interaction: {
@@ -349,10 +349,11 @@ for (const view of ['approval card', 'Terminal view', 'question card'] as const)
       await show(3);
       await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
     }
-    await yes.hover();
     expect(await answers()).toEqual([]);
     await yes.tap();
     await expect.poll(answers).toHaveLength(1);
+    await show(4); // the next dialog does not wait for the answer of the last one
+    await expect(yes).toBeEnabled({ timeout: 2_000 });
   });
 }
 

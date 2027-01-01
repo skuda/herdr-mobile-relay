@@ -48,13 +48,15 @@ func ApprovalFingerprint(classification Classification) string {
 		classification.Prompt = "" // it has rows around the dialog, which can change while the dialog is open
 	}
 	encoded, err := json.Marshal(struct {
-		Source  string   `json:"source,omitempty"`
-		Prompt  string   `json:"prompt"`
-		Command string   `json:"command"`
-		Options []string `json:"options"`
+		Source   string   `json:"source,omitempty"`
+		Prompt   string   `json:"prompt"`
+		Command  string   `json:"command"`
+		Options  []string `json:"options"`
+		Position int      `json:"position,omitempty"`
 	}{
 		Source: stableApprovalSource(classification.approvalSource),
 		Prompt: classification.Prompt, Command: classification.Command, Options: classification.Options,
+		Position: classification.ApprovalPosition,
 	})
 	if err != nil {
 		return ""
@@ -65,10 +67,9 @@ func ApprovalFingerprint(classification Classification) string {
 
 var (
 	approvalPositionPattern = regexp.MustCompile(`\s{2}(\d+) of \d+$`)
-	claudeInputPattern      = regexp.MustCompile(`^(?:Bash command|Tool use|Fetch)`)
+	claudeFilePattern       = regexp.MustCompile(`^(?:Create|Edit|Overwrite) file`)
 	dashedRulePattern       = regexp.MustCompile(`^╌{3,}$`)
-	outsideDialogPattern    = regexp.MustCompile(`^[^ ╌]`)        // the rows of a dialog are indented
-	newOutputPattern        = regexp.MustCompile(`^[❯›●⏺•⎿✻✔◻◼]`) // a prompt or an output marker
+	outsideDialogPattern    = regexp.MustCompile(`^[^ ╌]`) // the rows of a dialog are indented
 )
 
 // A focus marker, the indentation that shifts with it, and trailing padding are
@@ -155,7 +156,7 @@ func Classify(text, agent string) Classification {
 			return Classification{
 				Kind:             AttentionApproval,
 				Prompt:           textutil.Compact(strings.Join(summaryLines, "\n"), 500),
-				Command:          textutil.Compact(command, 401), // the phone shows 400 and marks a longer one as cut
+				Command:          textutil.Compact(command, 402), // the phone shows 400, without a space at the end, and marks a longer one as cut
 				Options:          dialog.options,
 				ApprovalFocus:    dialog.focus,
 				ApprovalPosition: dialog.position,
@@ -179,20 +180,19 @@ func Classify(text, agent string) Classification {
 	}
 }
 
-// claudeRequest returns what a dialog asks for. Two dashed rules in the first column enclose the input. The rows
-// above it name the tool, for Bash they only describe the command. Other dialogs name a file in their question.
+// claudeRequest returns what a dialog asks for. Two dashed rules in the first column enclose the input, and the rows
+// above it name the tool. For Bash they only describe the command, and a file is named in the question below.
 func claudeRequest(dialog []string) string {
 	rows := mapLines(dialog, strings.TrimSpace)
 	first, last := slices.IndexFunc(dialog, dashedRulePattern.MatchString), lastLineMatching(dialog, dashedRulePattern)
 	if first == last {
 		return approvalCommand(rows[1:])
 	}
-	request := rows[last+1:]
-	switch claudeInputPattern.FindString(rows[0]) {
-	case "Bash command":
+	request := slices.Concat(rows[1:first], rows[first+1:last])
+	if strings.HasPrefix(rows[0], "Bash command") {
 		request = rows[first+1 : last]
-	case "Tool use", "Fetch":
-		request = slices.Concat(rows[1:first], rows[first+1:last])
+	} else if claudeFilePattern.MatchString(rows[0]) {
+		request = rows[last+1:]
 	}
 	return strings.Join(request, " ")
 }
@@ -340,9 +340,11 @@ func detectApproval(p *pane, kind string) (approvalDialog, bool) {
 			if match := approvalPositionPattern.FindStringSubmatch(lines[title]); match != nil {
 				position, _ = strconv.Atoi(match[1])
 			}
-			command = claudeRequest(menuLines[title:rows[0].line])
+			command = claudeRequest(mapLines(p.raw[title:rows[0].line], func(row string) string {
+				return strings.TrimRight(textutil.StripANSI(row), " \t\r") // a command can end a row with "|"
+			}))
+			menuEnd = joinClaudeLabels(menuLines, rows, utf8.RuneCountInString(menuLines[title-1]))
 		}
-		menuEnd = joinClaudeLabels(menuLines, rows)
 		// A named session's input rule and task panel can end the screen below the dialog.
 		tail = menuLines[:claudeLiveEnd(lines)]
 	}
@@ -589,16 +591,17 @@ func latestApprovalMenu(lines []string) []approvalMenuRow {
 	return nil
 }
 
-// joinClaudeLabels adds the rows that a narrow screen wraps a label to, and returns the last row of the menu.
-func joinClaudeLabels(lines []string, rows []approvalMenuRow) int {
+// joinClaudeLabels adds the rows that a screen of this width wraps a label to, and returns the last row of the menu.
+func joinClaudeLabels(lines []string, rows []approvalMenuRow, width int) int {
 	end := -1
 	for i := range rows {
 		end = rows[i].line
 		indent := utf8.RuneCountInString(lines[end]) - utf8.RuneCountInString(menuPattern.FindStringSubmatch(lines[end])[3])
 		for _, line := range lines[end+1:] {
 			text := strings.TrimLeft(line, " ")
-			if len(line)-len(text) != indent || newOutputPattern.MatchString(text) {
-				break
+			word, _, _ := strings.Cut(text, " ")
+			if len(line)-len(text) != indent || utf8.RuneCountInString(lines[end]+word)+1 < width {
+				break // the word fits on the row above, so this is not a wrapped label
 			}
 			rows[i].label = textutil.Compact(rows[i].label+" "+text, 500)
 			end++

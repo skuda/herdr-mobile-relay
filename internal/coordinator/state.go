@@ -640,9 +640,9 @@ func (s *State) commitInventoryLocked(agents []*AgentState, baseRev int64, topol
 			rec = &paneRecord{}
 			s.panes[incoming.PaneID] = rec
 		}
-		// A blocked pane that was read before the last event can show the dialog of an earlier blocked event.
-		preserveRaw := exists && (topologyOnly ||
-			rec.rawRevision > baseRev && (cp.Status != existing.RawStatus || cp.Status == "blocked"))
+		// A read that is older than the blocked event can show the dialog of an earlier one.
+		preserveRaw := exists && (topologyOnly || rec.rawRevision > baseRev && cp.Status != existing.RawStatus ||
+			cp.Status == "blocked" && rec.blockedRevision > baseRev)
 		if preserveRaw {
 			cp.Status = existing.RawStatus
 			copyBlockedDetails(&cp, existing)

@@ -16,7 +16,7 @@ Classify: {Kind:approval Prompt:Claude wants to fetch content from example.com u
       example.com
    3. No, and tell Claude what to do}
 Classify.Interaction: nil
-ApprovalFingerprint: "f3358da89d5d57593e908b91951b58b32fafca4dc6929589c63a47aaa06842a7"
+ApprovalFingerprint: "bedff6e012cb2536c8aa68e9acc08c055be9ed34d7de8442e0a79963c6c6dd47"
 === claude-fetch-approval agent=hermes
 LayoutHint: false
 Parse: nil
@@ -47,4 +47,4 @@ Classify: {Kind:approval Prompt:Claude wants to fetch content from example.com u
       example.com
    3. No, and tell Claude what to do}
 Classify.Interaction: nil
-ApprovalFingerprint: "f3358da89d5d57593e908b91951b58b32fafca4dc6929589c63a47aaa06842a7"
+ApprovalFingerprint: "bedff6e012cb2536c8aa68e9acc08c055be9ed34d7de8442e0a79963c6c6dd47"

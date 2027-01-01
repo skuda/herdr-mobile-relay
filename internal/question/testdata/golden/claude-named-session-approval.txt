@@ -14,7 +14,7 @@ Classify: {Kind:approval Prompt:⎿ · What kind of file should I create? (Markd
    3. Yes, and switch to auto mode · auto mode handles these prompts for you
    4. No}
 Classify.Interaction: nil
-ApprovalFingerprint: "da622407b8a05a51145c285290b2cd925ffe4a9c0b2b8848752cd229e6ebfcfb"
+ApprovalFingerprint: "fa5b2722705c3802b4f6239b074d8fde9fc90af548a1a26dca36a7b1cc8390c3"
 === claude-named-session-approval agent=hermes
 LayoutHint: false
 Parse: nil
@@ -43,4 +43,4 @@ Classify: {Kind:approval Prompt:⎿ · What kind of file should I create? (Markd
    3. Yes, and switch to auto mode · auto mode handles these prompts for you
    4. No}
 Classify.Interaction: nil
-ApprovalFingerprint: "da622407b8a05a51145c285290b2cd925ffe4a9c0b2b8848752cd229e6ebfcfb"
+ApprovalFingerprint: "fa5b2722705c3802b4f6239b074d8fde9fc90af548a1a26dca36a7b1cc8390c3"

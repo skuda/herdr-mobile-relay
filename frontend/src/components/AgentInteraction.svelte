@@ -26,7 +26,7 @@
   {/await}
 {:else if options.length}
   <div class="quick-actions approval-choices" aria-label="Approval choices">
-    {#each options as option, index (`${agent.event_id}:${index}:${option}`)}
+    {#each options as option, index (`${agent.event_id}:${agent.approval_fingerprint}:${index}:${option}`)}
       <Button disabled={responding || blocked}
         variant={approvalButtonVariant(option, index, options.length)}
         onclick={() => { if (!readOnly && !responding && !blocked) relayStore.respond(agent, index, options.length, option); }}

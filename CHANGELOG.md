@@ -5,6 +5,13 @@ project follows [Semantic Versioning](https://semver.org/).
 
 ## [Unreleased]
 
+### Fixed
+
+- After **Resize Session** changed how an approval dialog wrapped, a refused
+  answer could stop you from answering again with "A different response was
+  already submitted". You can now answer again if the refused answer sent no
+  keys.
+
 ## [0.30.1] - 2026-12-16
 
 ### Changed

@@ -64,7 +64,11 @@ $ make check
 Enter to select · Esc to cancel`
 
 func commitApproval(state *State, paneID string) {
-	classification := question.Classify(approvalPane, "codex")
+	commitApprovalScreen(state, paneID, approvalPane)
+}
+
+func commitApprovalScreen(state *State, paneID, screen string) {
+	classification := question.Classify(screen, "codex")
 	state.CommitInventory([]*AgentState{{
 		PaneID: paneID, Agent: "codex", Status: "blocked",
 		AttentionKind:       question.AttentionApproval,

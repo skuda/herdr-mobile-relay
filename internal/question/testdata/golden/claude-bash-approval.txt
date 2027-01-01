@@ -1,7 +1,7 @@
 === claude-bash-approval agent=claude
 LayoutHint: false
 Parse: nil
-Classify: {Kind:approval Prompt:touch lab-alpha-one.txt && ls -la lab-alpha-one.txt && rm lab-alpha-one.txt ❯ 1. Yes 2. Yes, and don't ask again for touch lab-alpha-one.txt and rm lab-alpha-one.txt commands in /home/use r/projects/a-project-with-a-long-direct ory-name/and-a-long-subdirectory/work 3. Yes, and switch to auto mode · auto mode handles these prompts for you 4. No ────────────────────────────────── lab-chief ─ Command:touch lab-alpha-one.txt && ls -la lab-alpha-one.txt && rm lab-alpha-one.txt Options:[Yes Yes, and don't ask again for touch lab-alpha-one.txt and rm lab-alpha-one.txt commands in /home/user/projects/a-project-with-a-long-directory-name/and-a-long-subdirectory/work Yes, and switch to auto mode · auto mode handles these prompts for you No] ApprovalFocus:0 Interaction:<nil> ApprovalIdentity: approvalSource: Bash command
+Classify: {Kind:approval Prompt:touch lab-alpha-one.txt && ls -la lab-alpha-one.txt && rm lab-alpha-one.txt ❯ 1. Yes 2. Yes, and don't ask again for touch lab-alpha-one.txt and rm lab-alpha-one.txt commands in /home/use r/projects/a-project-with-a-long-direct ory-name/and-a-long-subdirectory/work 3. Yes, and switch to auto mode · auto mode handles these prompts for you 4. No ────────────────────────────────── lab-chief ─ Command:touch lab-alpha-one.txt && ls -la lab-alpha-one.txt && rm lab-alpha-one.txt Options:[Yes Yes, and don't ask again for touch lab-alpha-one.txt and rm lab-alpha-one.txt commands in /home/user/projects/a-project-with-a-long-directory-name/and-a-long-subdirectory/work Yes, and switch to auto mode · auto mode handles these prompts for you No] ApprovalFocus:0 Interaction:<nil> ApprovalIdentity: ApprovalPosition:1 approvalSource: Bash command
  Create, list and remove lab-alpha-one.txt
 
 ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
@@ -20,7 +20,7 @@ Classify: {Kind:approval Prompt:touch lab-alpha-one.txt && ls -la lab-alpha-one.
       mode handles these prompts for you
    4. No}
 Classify.Interaction: nil
-ApprovalFingerprint: "9f55078390c770a022e997c3b9500378d82a5c617825c32ad02299fef7a2fd22"
+ApprovalFingerprint: "77f02f89d47381ec1597c7fb43a25cd229b8b2380f45884d929c58c1cc86e890"
 === claude-bash-approval agent=hermes
 LayoutHint: false
 Parse: nil
@@ -36,7 +36,7 @@ ApprovalFingerprint: ""
 === claude-bash-approval agent=claude crlf
 LayoutHint: false
 Parse: nil
-Classify: {Kind:approval Prompt:touch lab-alpha-one.txt && ls -la lab-alpha-one.txt && rm lab-alpha-one.txt ❯ 1. Yes 2. Yes, and don't ask again for touch lab-alpha-one.txt and rm lab-alpha-one.txt commands in /home/use r/projects/a-project-with-a-long-direct ory-name/and-a-long-subdirectory/work 3. Yes, and switch to auto mode · auto mode handles these prompts for you 4. No ────────────────────────────────── lab-chief ─ Command:touch lab-alpha-one.txt && ls -la lab-alpha-one.txt && rm lab-alpha-one.txt Options:[Yes Yes, and don't ask again for touch lab-alpha-one.txt and rm lab-alpha-one.txt commands in /home/user/projects/a-project-with-a-long-directory-name/and-a-long-subdirectory/work Yes, and switch to auto mode · auto mode handles these prompts for you No] ApprovalFocus:0 Interaction:<nil> ApprovalIdentity: approvalSource: Bash command
+Classify: {Kind:approval Prompt:touch lab-alpha-one.txt && ls -la lab-alpha-one.txt && rm lab-alpha-one.txt ❯ 1. Yes 2. Yes, and don't ask again for touch lab-alpha-one.txt and rm lab-alpha-one.txt commands in /home/use r/projects/a-project-with-a-long-direct ory-name/and-a-long-subdirectory/work 3. Yes, and switch to auto mode · auto mode handles these prompts for you 4. No ────────────────────────────────── lab-chief ─ Command:touch lab-alpha-one.txt && ls -la lab-alpha-one.txt && rm lab-alpha-one.txt Options:[Yes Yes, and don't ask again for touch lab-alpha-one.txt and rm lab-alpha-one.txt commands in /home/user/projects/a-project-with-a-long-directory-name/and-a-long-subdirectory/work Yes, and switch to auto mode · auto mode handles these prompts for you No] ApprovalFocus:0 Interaction:<nil> ApprovalIdentity: ApprovalPosition:1 approvalSource: Bash command
  Create, list and remove lab-alpha-one.txt
 
 ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
@@ -55,4 +55,4 @@ Classify: {Kind:approval Prompt:touch lab-alpha-one.txt && ls -la lab-alpha-one.
       mode handles these prompts for you
    4. No}
 Classify.Interaction: nil
-ApprovalFingerprint: "9f55078390c770a022e997c3b9500378d82a5c617825c32ad02299fef7a2fd22"
+ApprovalFingerprint: "77f02f89d47381ec1597c7fb43a25cd229b8b2380f45884d929c58c1cc86e890"

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"math"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -32,6 +33,8 @@ type Classification struct {
 	ApprovalFocus    int
 	Interaction      *Interaction
 	ApprovalIdentity string
+	// ApprovalPosition is the place of a Claude Code dialog in its queue, "2 of 3" in its title. 0 means not read.
+	ApprovalPosition int
 	approvalSource   string
 }
 
@@ -42,14 +45,20 @@ func ApprovalFingerprint(classification Classification) string {
 	if classification.ApprovalIdentity != "" {
 		return classification.ApprovalIdentity
 	}
+	prompt := classification.Prompt
+	if classification.ApprovalPosition > 0 {
+		prompt = "" // it has rows around the dialog, which change while the dialog is open
+	}
 	encoded, err := json.Marshal(struct {
-		Source  string   `json:"source,omitempty"`
-		Prompt  string   `json:"prompt"`
-		Command string   `json:"command"`
-		Options []string `json:"options"`
+		Source   string   `json:"source,omitempty"`
+		Prompt   string   `json:"prompt"`
+		Command  string   `json:"command"`
+		Options  []string `json:"options"`
+		Position int      `json:"position,omitempty"`
 	}{
 		Source: stableApprovalSource(classification.approvalSource),
-		Prompt: classification.Prompt, Command: classification.Command, Options: classification.Options,
+		Prompt: prompt, Command: classification.Command, Options: classification.Options,
+		Position: classification.ApprovalPosition,
 	})
 	if err != nil {
 		return ""
@@ -58,26 +67,15 @@ func ApprovalFingerprint(classification Classification) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// newOutputPattern matches a prompt or an output marker, which no wrapped label starts with.
-var newOutputPattern = regexp.MustCompile(`^[❯›>$●⏺•⎿✻]`)
+// newOutputPattern matches a prompt or an output marker, where the last choice of a menu ends.
+var newOutputPattern = regexp.MustCompile(`^[❯›>$●⏺•⎿✻✔◻◼]`)
 
 var dashedRulePattern = regexp.MustCompile(`^╌{3,}$`)
 
-var approvalPositionPattern = regexp.MustCompile(`\s{2}(\d+) of \d+$`)
-
-// ApprovalPosition reads the place of a Claude Code approval in its queue from the title
-// row, "Tool use   2 of 3". An approval without a number is the first one.
-func ApprovalPosition(classification Classification) int {
-	if classification.Kind != AttentionApproval {
-		return 0
-	}
-	title, _, _ := strings.Cut(classification.approvalSource, "\n")
-	if match := approvalPositionPattern.FindStringSubmatch(title); match != nil {
-		position, _ := strconv.Atoi(match[1])
-		return position
-	}
-	return 1
-}
+var (
+	approvalPositionPattern = regexp.MustCompile(`\s{2}(\d+) of \d+$`)
+	claudeQuestionPattern   = regexp.MustCompile(`(?i)^(?:do|would) you (?:want|like) to\b`)
+)
 
 // A focus marker, the indentation that shifts with it, and trailing padding are
 // presentation: the same dialog with the cursor on another row is the same
@@ -161,12 +159,13 @@ func Classify(text, agent string) Classification {
 				command = approvalCommand(summaryLines)
 			}
 			return Classification{
-				Kind:           AttentionApproval,
-				Prompt:         textutil.Compact(strings.Join(summaryLines, "\n"), 500),
-				Command:        textutil.Compact(command, 240),
-				Options:        dialog.options,
-				ApprovalFocus:  dialog.focus,
-				approvalSource: dialog.source,
+				Kind:             AttentionApproval,
+				Prompt:           textutil.Compact(strings.Join(summaryLines, "\n"), 500),
+				Command:          compactRequest(command),
+				Options:          dialog.options,
+				ApprovalFocus:    dialog.focus,
+				approvalSource:   dialog.source,
+				ApprovalPosition: dialog.position,
 			}
 		}
 	}
@@ -186,32 +185,53 @@ func Classify(text, agent string) Classification {
 	}
 }
 
-// claudeApprovalCommand names the request of a dialog, given its rows above the choices.
-// Two dashed rules enclose the input. A tool's name is above them, and for Bash only
-// the agent's description.
+// claudeApprovalCommand names the request of a dialog, given its indented rows above the choices.
+// Two dashed rules in the first column enclose the input. A tool's name is above them, for Bash only a description.
 func claudeApprovalCommand(dialog []string) string {
-	if len(dialog) == 0 {
+	rows := mapLines(dialog, strings.TrimSpace)
+	if len(rows) == 0 {
 		return ""
 	}
-	title, rows := dialog[0], dialog[1:]
-	isBash := strings.HasPrefix(title, "Bash command")
-	if !isBash && !strings.HasPrefix(title, "Tool use") && !strings.HasPrefix(title, "Fetch") {
-		return approvalCommand(dialog)
+	isBash := strings.HasPrefix(rows[0], "Bash command")
+	if !isBash && !strings.HasPrefix(rows[0], "Tool use") && !strings.HasPrefix(rows[0], "Fetch") {
+		question := strings.Join(rows[max(lastLineMatching(rows, claudeQuestionPattern), 0):], " ")
+		if claudeQuestionPattern.MatchString(question) && !strings.Contains(question, "to proceed") {
+			return question
+		}
+		return approvalCommand(rows)
 	}
-	var request []string
-	rules := 0
-	for _, line := range rows {
-		switch {
-		case line == "" || isBash && rules == 0 && !dashedRulePattern.MatchString(line):
-		case !dashedRulePattern.MatchString(line):
-			request = append(request, line)
-		case rules == 1:
-			return strings.Join(request, " ")
-		default:
-			rules++
+	first := slices.IndexFunc(dialog, dashedRulePattern.MatchString)
+	length := slices.IndexFunc(dialog[first+1:], dashedRulePattern.MatchString)
+	if first < 0 || length < 0 {
+		return approvalCommand(rows[1:])
+	}
+	request := rows[first+1 : first+1+length]
+	if !isBash {
+		request = slices.Concat(rows[1:first], request)
+	}
+	if command := strings.TrimSpace(strings.Join(request, " ")); command != "" {
+		return command
+	}
+	return approvalCommand(rows[1:])
+}
+
+// claudeTurnEnd finds the last completed turn. A row inside a dialog is indented and can read like one: "Waiting for 5s".
+func claudeTurnEnd(rows []string) int {
+	for index := len(rows) - 1; index >= 0; index-- {
+		if !strings.HasPrefix(rows[index], " ") && turnDurationPattern.MatchString(rows[index]) {
+			return index
 		}
 	}
-	return approvalCommand(rows)
+	return -1
+}
+
+// compactRequest marks a cut request, which would look complete. The phone shows the same number of characters.
+func compactRequest(request string) string {
+	const limit = 400
+	if whole := textutil.Compact(request, limit+1); utf8.RuneCountInString(whole) <= limit {
+		return whole
+	}
+	return textutil.Compact(request, limit-1) + "…"
 }
 
 func approvalSummaryLines(p *pane, kind string) []string {
@@ -289,10 +309,11 @@ func hermesApprovalRows(rows []approvalMenuRow) ([]approvalMenuRow, int, bool) {
 }
 
 type approvalDialog struct {
-	options []string
-	focus   int
-	command string
-	source  string
+	options  []string
+	focus    int
+	command  string
+	source   string
+	position int // not 0 when source holds the whole dialog
 }
 
 func detectApproval(p *pane, kind string) (approvalDialog, bool) {
@@ -321,16 +342,6 @@ func detectApproval(p *pane, kind string) (approvalDialog, bool) {
 	if len(rows) < 2 {
 		return approvalDialog{}, false
 	}
-	menuEnd := rows[len(rows)-1].line
-	// A dialog's top rule starts in the first column; rows inside the dialog are indented.
-	rule := lastLineMatching(menuLines[:rows[0].line], pureRule)
-	if kind == agentkind.Claude {
-		width := math.MaxInt // no edge known
-		if rule >= 0 {
-			width = utf8.RuneCountInString(menuLines[rule])
-		}
-		menuEnd = joinClaudeLabels(menuLines, rows, width)
-	}
 	isHermes := kind == agentkind.Hermes
 	focus := 0
 	if isHermes {
@@ -344,6 +355,9 @@ func detectApproval(p *pane, kind string) (approvalDialog, bool) {
 	}
 
 	latestCompleted := latestCompletedTurnLine(lines)
+	if kind == agentkind.Claude && latestCompleted < rows[0].line {
+		latestCompleted = claudeTurnEnd(menuLines[:rows[0].line])
+	}
 	if rows[0].line <= latestCompleted {
 		return approvalDialog{}, false
 	}
@@ -356,14 +370,26 @@ func detectApproval(p *pane, kind string) (approvalDialog, bool) {
 	if !approvalHeader(kind, header) {
 		return approvalDialog{}, false
 	}
-	tail, sourceStart, command := menuLines, headerStart, ""
+	tail, menuEnd, sourceStart, command, position := menuLines, rows[len(rows)-1].line, headerStart, "", 0
 	if kind == agentkind.Claude {
-		// The fingerprint covers the whole dialog and no row above it. In a tall one the request
-		// is above the header rows, and an answer could go to another request.
-		if rule > latestCompleted {
-			sourceStart = rule + 1
+		width := math.MaxInt // no edge known
+		// The source starts at the dialog's top rule, which is in the first column: the request of a tall
+		// dialog is above the header rows, and an answer could go to another request.
+		if rule := lastLineMatching(menuLines[:rows[0].line], pureRule); rule > latestCompleted {
+			width = utf8.RuneCountInString(menuLines[rule])
+			sourceStart, position = rule+1, 1
+			if match := approvalPositionPattern.FindStringSubmatch(lines[sourceStart]); match != nil {
+				position, _ = strconv.Atoi(match[1])
+				// A longer queue, "1 of 2" that becomes "1 of 3", is the same dialog.
+				menuLines = slices.Clone(menuLines)
+				menuLines[sourceStart] = strings.TrimRight(strings.TrimSuffix(menuLines[sourceStart], match[0]), " ")
+			}
 		}
-		command = claudeApprovalCommand(lines[sourceStart:rows[0].line])
+		menuEnd = joinClaudeLabels(menuLines, rows, width)
+		command = claudeApprovalCommand(menuLines[sourceStart:rows[0].line])
+		if position == 0 && headerStart > latestCompleted+1 {
+			command = "… " + command // the top of the dialog is above the rows that were read
+		}
 		// A named session's input rule and task panel can end the screen below the dialog.
 		tail = menuLines[:claudeLiveEnd(lines)]
 	}
@@ -379,10 +405,11 @@ func detectApproval(p *pane, kind string) (approvalDialog, bool) {
 		}
 	}
 	return approvalDialog{
-		options: options,
-		focus:   focus,
-		command: command,
-		source:  strings.Join(menuLines[sourceStart:rows[len(rows)-1].line+1], "\n"),
+		options:  options,
+		focus:    focus,
+		command:  command,
+		source:   strings.Join(menuLines[sourceStart:rows[len(rows)-1].line+1], "\n"),
+		position: position,
 	}, true
 }
 
@@ -619,7 +646,8 @@ func joinClaudeLabels(lines []string, rows []approvalMenuRow, width int) int {
 		indent := utf8.RuneCountInString(lines[end]) - utf8.RuneCountInString(menuPattern.FindStringSubmatch(lines[end])[3])
 		for _, line := range lines[end+1:] {
 			text := strings.TrimLeft(line, " ")
-			if text == "" || len(line)-len(text) != indent || newOutputPattern.MatchString(text) {
+			if strings.TrimSpace(text) == "" || len(line)-len(text) != indent ||
+				i == len(rows)-1 && newOutputPattern.MatchString(text) {
 				break
 			}
 			// A word that is longer than a row, such as a path, is cut at the screen's edge.

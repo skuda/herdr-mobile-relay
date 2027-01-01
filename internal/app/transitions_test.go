@@ -352,7 +352,7 @@ func TestApprovalPushSuppressedWhenAttentionIsReclassified(t *testing.T) {
 		question.Classification{
 			Kind:   question.AttentionChat,
 			Prompt: "What would you like to work on next?",
-		}, "", 0,
+		}, "",
 	)
 	if !committed {
 		t.Fatal("chat reclassification was not committed")
@@ -420,7 +420,7 @@ func TestChatCompletionRetiresWaitingAlertAfterUnchangedPoll(t *testing.T) {
 
 	classified, _, ok := s.state.CommitAttentionClassification(
 		paneID, alert.Key.EventID, alert.Key.Generation, s.state.ContentRevision(paneID),
-		question.Classification{Kind: question.AttentionChat, Prompt: "The request has been answered."}, "", 0,
+		question.Classification{Kind: question.AttentionChat, Prompt: "The request has been answered."}, "",
 	)
 	if !ok {
 		t.Fatal("could not classify chat completion")

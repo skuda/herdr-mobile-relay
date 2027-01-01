@@ -123,7 +123,8 @@ func goldenRun(b *strings.Builder, title, text, agent string) {
 	classification := Classify(text, agent)
 	interaction := classification.Interaction
 	classification.Interaction = nil
-	fmt.Fprintf(b, "Classify: %+v\n", classification)
+	// Only Claude Code dialogs have a position.
+	b.WriteString(strings.Replace(fmt.Sprintf("Classify: %+v\n", classification), " ApprovalPosition:0", "", 1))
 	goldenInteraction(b, "Classify.Interaction", interaction)
 	classification.Interaction = interaction
 	fmt.Fprintf(b, "ApprovalFingerprint: %q\n", ApprovalFingerprint(classification))

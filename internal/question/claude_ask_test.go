@@ -2,8 +2,10 @@ package question
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/0cv/herdr-mobile-relay/internal/question/testfixture"
 )
@@ -260,14 +262,69 @@ func TestClaudeApprovalIgnoresAnEarlierDialogAndNewerOutput(t *testing.T) {
 	}
 	frame := attentionFixture(t, "claude-tool-approval-second.ansi")
 	ruled := strings.Replace(frame, "settings.json to update hooks", "────────────────────", 1)
-	if got := Classify(ruled, "claude"); ruled == frame || ApprovalPosition(got) != 2 || !strings.HasPrefix(got.Command, "lab-dns") {
-		t.Errorf("a rule inside the dialog cut it: position %d, command %q", ApprovalPosition(got), got.Command)
+	live, _ := ClassifyLive(ruled, "claude")
+	for _, got := range []Classification{Classify(ruled, "claude"), live} {
+		if ruled == frame || got.ApprovalPosition != 2 || !strings.HasPrefix(got.Command, "lab-dns") {
+			t.Errorf("a rule inside the dialog cut it: position %d, command %q", got.ApprovalPosition, got.Command)
+		}
 	}
-	for _, row := range []string{"❯ Ask anything", "● Done", "$ make"} {
+	for _, row := range []string{"❯ Ask anything", "● Done", "$ make", "✔ Deployment complete"} {
 		screen := "────────\n Bash command\n make check\n Do you want to proceed?\n ❯ 1. Yes\n   2. No\n      " + row
 		if got := Classify(screen, "claude"); got.Kind == AttentionApproval {
 			t.Errorf("newer row %q is read as part of a choice: %q", row, got.Options)
 		}
+	}
+	// The top rule of this dialog is missing, so the last one on the screen belongs to an earlier dialog.
+	fingerprint := func(output string) string {
+		return ApprovalFingerprint(Classify("────────\n"+output+strings.Repeat("\n row", 12)+
+			"\n✻ Worked for 5s\n Bash command\n make check\n Do you want to proceed?\n ❯ 1. Yes\n   2. No", "claude"))
+	}
+	if got := fingerprint("one"); got == "" || got != fingerprint("two") {
+		t.Error("the fingerprint covers output of an earlier turn")
+	}
+}
+
+func TestClaudeApprovalRequestWithUnusualRows(t *testing.T) {
+	const top, dashes, choices = "────────────────────────\n", "╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌\n", " ❯ 1. Yes\n   2. No"
+	const proceed = " Do you want to proceed?\n" + choices
+	for name, tc := range map[string]struct {
+		screen, command string
+		position        int
+	}{
+		"dashes in the command": {top + " Bash command\n" + dashes + " make test\n ╌╌╌╌\n rm -rf data\n" + dashes + proceed,
+			"make test ╌╌╌╌ rm -rf data", 1},
+		"dashes in the description": {top + " Bash command\n Tidy\n ╌╌╌\n up\n ╌╌╌\n" + dashes + " rm -rf data\n" + dashes + proceed,
+			"rm -rf data", 1},
+		"a command row like a finished turn": {top + " Bash command    2 of 2\n" + dashes + " make a\n # Waiting for 10s\n make b\n" + dashes + proceed,
+			"make a # Waiting for 10s make b", 2},
+		"a file question that wraps": {top + " Edit file\n" + dashes + " 1 $ rm -rf data\n $ make\n" + dashes + " Do you want to make this edit to\n state_test.go?\n" + choices,
+			"Do you want to make this edit to state_test.go?", 1},
+		"no top rule": {" Progress   3 of 10\n Bash command\n" + dashes + " make\n" + dashes + proceed,
+			"make", 0},
+		"a top that was not read": {strings.Repeat(" a row\n", 80) + " EOF\n" + proceed, "… EOF", 0},
+	} {
+		got := Classify(tc.screen, "claude")
+		if got.Kind != AttentionApproval || got.Command != tc.command || got.ApprovalPosition != tc.position {
+			t.Errorf("%s: kind %q, command %q, position %d, want %q, %d", name, got.Kind, got.Command, got.ApprovalPosition, tc.command, tc.position)
+		}
+	}
+	long := Classify(top+" Bash command\n"+dashes+" echo"+strings.Repeat(" word", 100)+" && rm -rf data\n"+dashes+proceed, "claude")
+	if utf8.RuneCountInString(long.Command) != 400 || !strings.HasSuffix(long.Command, "…") {
+		t.Errorf("a cut request looks complete: %q", long.Command)
+	}
+	home := Classify(top+" Bash command\n"+dashes+" ls\n"+dashes+" Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, and always allow\n      $HOME/code\n   3. No", "claude")
+	if len(home.Options) != 3 || home.Options[1] != "Yes, and always allow $HOME/code" {
+		t.Errorf("a choice ends before a dollar sign: %q", home.Options)
+	}
+	blank := Classify(top+" Bash command\n"+dashes+" ls\n"+dashes+proceed+"\n      \u00a0", "claude") // no-break space
+	if !slices.Equal(blank.Options, []string{"Yes", "No"}) {
+		t.Errorf("choices above a blank row = %q", blank.Options)
+	}
+
+	dialog := top + " Bash command\n" + dashes + " make\n" + dashes + proceed
+	first := ApprovalFingerprint(Classify("● Agent one: 3 tools\n"+dialog+"\n\n──────── lab ─", "claude"))
+	if first == "" || first != ApprovalFingerprint(Classify("● Agent one: 4 tools\n"+dialog+"\n\n──────── lab ─", "claude")) {
+		t.Error("a row above the dialog changes its fingerprint")
 	}
 }
 
@@ -279,14 +336,14 @@ func TestApprovalPosition(t *testing.T) {
 		{"claude-tool-approval-first", "claude", 1},
 		{"claude-tool-approval-second", "claude", 2},
 		{"claude-fetch-approval", "claude", 1},
-		{"codex-final-approval", "codex", 1},
+		{"codex-final-approval", "codex", 0},
 	} {
 		frame := attentionFixture(t, tc.fixture+".ansi")
-		if got := ApprovalPosition(Classify(frame, tc.agent)); got != tc.want {
+		if got := Classify(frame, tc.agent).ApprovalPosition; got != tc.want {
 			t.Errorf("%s = %d, want %d", tc.fixture, got, tc.want)
 		}
-		if live, _ := ClassifyLive(frame, tc.agent); live.Kind != "" && ApprovalPosition(live) != tc.want {
-			t.Errorf("%s on the screen = %d, want %d", tc.fixture, ApprovalPosition(live), tc.want)
+		if live, _ := ClassifyLive(frame, tc.agent); live.Kind != "" && live.ApprovalPosition != tc.want {
+			t.Errorf("%s on the screen = %d, want %d", tc.fixture, live.ApprovalPosition, tc.want)
 		}
 	}
 }

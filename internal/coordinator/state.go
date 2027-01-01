@@ -640,7 +640,9 @@ func (s *State) commitInventoryLocked(agents []*AgentState, baseRev int64, topol
 			rec = &paneRecord{}
 			s.panes[incoming.PaneID] = rec
 		}
-		preserveRaw := exists && (topologyOnly || rec.rawRevision > baseRev && cp.Status != existing.RawStatus)
+		// A blocked pane that was read before the last event can show the dialog of an earlier blocked event.
+		preserveRaw := exists && (topologyOnly ||
+			rec.rawRevision > baseRev && (cp.Status != existing.RawStatus || cp.Status == "blocked"))
 		if preserveRaw {
 			cp.Status = existing.RawStatus
 			copyBlockedDetails(&cp, existing)
@@ -883,10 +885,8 @@ func (s *State) applyBlockedCycleLocked(agent, existing *AgentState) {
 	agent.BlockedEventID = s.newBlockedEventIDLocked()
 }
 
-// followApprovalQueueLocked starts a new blocked event when the next dialog of a queue
-// replaced the answered one without another status between them. Only a higher position
-// proves that: wrapping, focus and the length of the queue change while a dialog is open,
-// and a new event lets the phone answer again.
+// followApprovalQueueLocked starts a new blocked event, which takes a new answer, when the next dialog of a queue
+// replaced the answered one. Only a higher position proves that: the rest can change while a dialog is open.
 func (s *State) followApprovalQueueLocked(agent *AgentState, previous int) {
 	if previous > 0 && agent.ApprovalPosition > previous {
 		agent.BlockedEventID = s.newBlockedEventIDLocked()
@@ -1042,7 +1042,6 @@ func (s *State) CommitAttentionClassification(
 	contentRevision int64,
 	classification question.Classification,
 	liveIdentity string,
-	approvalPosition int,
 ) (*AgentState, int64, bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1060,7 +1059,6 @@ func (s *State) CommitAttentionClassification(
 	previous, position := agent.AttentionKind, agent.ApprovalPosition
 	agent.LiveIdentity = liveIdentity
 	changed := applyAttentionClassification(agent, classification)
-	agent.ApprovalPosition = approvalPosition
 	s.followApprovalQueueLocked(agent, position)
 	if changed {
 		s.revCounter++
@@ -1103,7 +1101,7 @@ func applyAttentionClassification(
 	agent.Command = classification.Command
 	agent.Options = options
 	agent.ApprovalFingerprint = nextApprovalFingerprint
-	agent.ApprovalPosition = question.ApprovalPosition(classification)
+	agent.ApprovalPosition = classification.ApprovalPosition
 	agent.Interaction = nextInteraction
 	agent.InteractionID = nextInteractionID
 	return changed

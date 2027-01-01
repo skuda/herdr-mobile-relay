@@ -18,8 +18,6 @@
     approvalOptions,
     homeAgentLabel,
     hostLabel,
-    notePress,
-    pressBeganHere,
     questionInteraction,
     sessionName,
     sortedAgents,
@@ -440,7 +438,7 @@
                 <span>{mark.label + activityAge(agent, group)}</span>
               </span>
               {#if preview}
-                <span class="prompt-preview" class:prompt-full={interaction && quickQuestion(interaction)}>{preview}</span>
+                <span class="prompt-preview" class:prompt-full={options.length || (interaction && quickQuestion(interaction))}>{preview}</span>
               {/if}
             </span>
           </span>
@@ -453,7 +451,7 @@
                   size="sm"
                   disabled={!inventoryReady}
                   title={!inventoryReady ? 'Agent controls are unavailable until Herdr inventory recovers.' : undefined}
-                  onclick={() => quickAnswer(agent, interaction, Number.isInteger(option.index) ? option.index : position)}
+                  onpress={() => quickAnswer(agent, interaction, Number.isInteger(option.index) ? option.index : position)}
                 >{option.label}</Button>
               {/each}
               <Button variant="secondary" size="sm" onclick={() => onopen(agent)}>More…</Button>
@@ -468,8 +466,7 @@
                   size="sm"
                   disabled={!inventoryReady}
                   title={!inventoryReady ? 'Agent controls are unavailable until Herdr inventory recovers.' : undefined}
-                  onpointerdown={notePress}
-                  onclick={(event) => { if (pressBeganHere(event)) respond(agent, index, options.length, option); }}
+                  onpress={() => respond(agent, index, options.length, option)}
                 >{option}</Button>
               {/each}
             {/if}

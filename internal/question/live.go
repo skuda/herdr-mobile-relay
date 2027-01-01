@@ -175,7 +175,7 @@ func liveClaude(p *pane, agent string) Classification {
 			first := menu[0].line
 			header := beforeBlanks(lines, first) - 1
 			if header >= 0 && approvalHeader(agentkind.Claude, lines[header]) {
-				start := lastLineMatching(lines[:header], pureRule)
+				start := lastLineMatching(p.indented()[:header], pureRule)
 				if start >= 0 {
 					// Classify finds "Bash command" below the dialog's opening rule.
 					return liveSpan(p, start, footer, hint, agent, AttentionApproval)

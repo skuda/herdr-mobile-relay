@@ -13,13 +13,16 @@ project follows [Semantic Versioning](https://semver.org/).
 - Two Claude Code approvals that differ only near the top of a tall dialog are
   no longer taken for the same one.
 - A Claude Code approval shows what it asks for: the tool and its input, or the
-  whole shell command. In a named session the phone showed the session name.
-  Choices that wrap on a narrow screen show their whole text, and a web fetch
-  approval has its buttons.
+  shell command with all its rows. The card showed at most three rows, and of a
+  wrapped command only the last one. A request that is too long for the card
+  ends with "…".
+- In a named session, a Claude Code approval no longer shows the session name as
+  its request. Choices that wrap on a narrow screen show their whole text, and a
+  web fetch approval has its buttons.
 - In the Terminal view, a long path in an approval choice wraps. It could push
   the other choices off the screen.
-- A tap that starts on one approval no longer answers the next one when the
-  dialog changes under your finger.
+- A tap that starts on one approval, or on a one-tap answer of a question card,
+  no longer answers the next one when the dialog changes under your finger.
 - After **Resize Session** changed how an approval dialog wrapped, a refused
   answer could stop you from answering again with "A different response was
   already submitted". You can now answer again if the refused answer sent no

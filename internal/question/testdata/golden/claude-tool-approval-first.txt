@@ -1,7 +1,7 @@
 === claude-tool-approval-first agent=claude
 LayoutHint: false
 Parse: nil
-Classify: {Kind:approval Prompt:PreToolUse:mcp__lab-dns__dns_records requires confirmation for this tool: Unclassified cloud-resource tool — confirm to be safe. [settings] settings.json to update hooks This tool: lab-dns — DNS records ❯ 1. Yes 2. Yes, and don't ask again for this tool in this project 3. No ──────────────────────────── lab-chief ─ Command:lab-dns — DNS records Tool: (MCP) zone: "lab.example" search: "inbox" Options:[Yes Yes, and don't ask again for this tool in this project No] ApprovalFocus:0 Interaction:<nil> ApprovalIdentity: approvalSource: Tool use                        1 of 2
+Classify: {Kind:approval Prompt:PreToolUse:mcp__lab-dns__dns_records requires confirmation for this tool: Unclassified cloud-resource tool — confirm to be safe. [settings] settings.json to update hooks This tool: lab-dns — DNS records ❯ 1. Yes 2. Yes, and don't ask again for this tool in this project 3. No ──────────────────────────── lab-chief ─ Command:lab-dns — DNS records Tool: (MCP) zone: "lab.example" search: "inbox" Options:[Yes Yes, and don't ask again for this tool in this project No] ApprovalFocus:0 Interaction:<nil> ApprovalIdentity: ApprovalPosition:1 approvalSource: Tool use
  lab-dns — DNS records Tool: (MCP)
 ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
  zone: "lab.example"
@@ -27,7 +27,7 @@ Classify: {Kind:approval Prompt:PreToolUse:mcp__lab-dns__dns_records requires co
       tool in this project
    3. No}
 Classify.Interaction: nil
-ApprovalFingerprint: "5a49f3e56b1041ee4089d7d79540ed1662d9db92e935068162094654a358725d"
+ApprovalFingerprint: "7df9b0879dc001dadb50139cd80163fc82d73c846ace632f6bbe80a19c6228e7"
 === claude-tool-approval-first agent=hermes
 LayoutHint: false
 Parse: nil
@@ -43,7 +43,7 @@ ApprovalFingerprint: ""
 === claude-tool-approval-first agent=claude crlf
 LayoutHint: false
 Parse: nil
-Classify: {Kind:approval Prompt:PreToolUse:mcp__lab-dns__dns_records requires confirmation for this tool: Unclassified cloud-resource tool — confirm to be safe. [settings] settings.json to update hooks This tool: lab-dns — DNS records ❯ 1. Yes 2. Yes, and don't ask again for this tool in this project 3. No ──────────────────────────── lab-chief ─ Command:lab-dns — DNS records Tool: (MCP) zone: "lab.example" search: "inbox" Options:[Yes Yes, and don't ask again for this tool in this project No] ApprovalFocus:0 Interaction:<nil> ApprovalIdentity: approvalSource: Tool use                        1 of 2
+Classify: {Kind:approval Prompt:PreToolUse:mcp__lab-dns__dns_records requires confirmation for this tool: Unclassified cloud-resource tool — confirm to be safe. [settings] settings.json to update hooks This tool: lab-dns — DNS records ❯ 1. Yes 2. Yes, and don't ask again for this tool in this project 3. No ──────────────────────────── lab-chief ─ Command:lab-dns — DNS records Tool: (MCP) zone: "lab.example" search: "inbox" Options:[Yes Yes, and don't ask again for this tool in this project No] ApprovalFocus:0 Interaction:<nil> ApprovalIdentity: ApprovalPosition:1 approvalSource: Tool use
  lab-dns — DNS records Tool: (MCP)
 ╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌
  zone: "lab.example"
@@ -69,4 +69,4 @@ Classify: {Kind:approval Prompt:PreToolUse:mcp__lab-dns__dns_records requires co
       tool in this project
    3. No}
 Classify.Interaction: nil
-ApprovalFingerprint: "5a49f3e56b1041ee4089d7d79540ed1662d9db92e935068162094654a358725d"
+ApprovalFingerprint: "7df9b0879dc001dadb50139cd80163fc82d73c846ace632f6bbe80a19c6228e7"

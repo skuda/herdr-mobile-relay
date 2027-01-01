@@ -299,11 +299,14 @@ func TestRedrawnApprovalTakesNoSecondKey(t *testing.T) {
 		}
 		return changed
 	}
-	for name, tc := range map[string]struct{ shown, redrawn string }{
-		"longer queue":      {first, redraw(first, "1 of 2", "1 of 3")},
-		"number comes late": {redraw(first, "1 of 2", "      "), first},
-		"number goes away":  {second, redraw(second, "2 of 2", "      ")},
-		"another wrap":      {first, redraw(first, "confirm to be safe.", "confirm\n │ to be safe.")},
+	for name, tc := range map[string]struct {
+		shown, redrawn string
+		same           bool
+	}{
+		"longer queue":      {first, redraw(first, "1 of 2", "1 of 3"), true},
+		"number comes late": {redraw(first, "1 of 2", "      "), first, true},
+		"number goes away":  {second, redraw(second, "2 of 2", "      "), false},
+		"another wrap":      {first, redraw(first, "confirm to be safe.", "confirm\n │ to be safe."), false},
 	} {
 		for _, uncertain := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s, uncertain send %t", name, uncertain), func(t *testing.T) {
@@ -320,20 +323,43 @@ func TestRedrawnApprovalTakesNoSecondKey(t *testing.T) {
 					t.Fatalf("first answer = %+v", result)
 				}
 				redrawn := showClaudeApproval(client, state, tc.redrawn)
-				if redrawn.ApprovalFingerprint == shown.ApprovalFingerprint {
-					t.Fatal("the redraw did not change the fingerprint")
+				if same := redrawn.ApprovalFingerprint == shown.ApprovalFingerprint; same != tc.same {
+					t.Fatalf("the redraw keeps the fingerprint: %t, want %t", same, tc.same)
 				}
 				if redrawn.BlockedEventID != shown.BlockedEventID {
 					t.Fatal("the redraw started a new blocked event")
 				}
-				if result := d.Handle(t.Context(), probeResponse(redrawn, 0)); result.OK {
-					t.Fatalf("answer after the redraw = %+v, want a refusal", result)
+				// The same dialog gets the stored result of its answer, another one a refusal.
+				if result := d.Handle(t.Context(), probeResponse(redrawn, 0)); result.OK != (tc.same && !uncertain) {
+					t.Fatalf("answer after the redraw = %+v", result)
 				}
 				if sends := client.callsTo("SendKeys"); len(sends) != 1 {
 					t.Fatalf("the approval got %d key sends, want 1: %+v", len(sends), sends)
 				}
 			})
 		}
+	}
+}
+
+// A poll read "2 of 2", and the agent went on to a new queue before the poll was stored.
+func TestOlderReadDoesNotFollowAnApprovalQueue(t *testing.T) {
+	state := NewState(testLogger())
+	commit := func(position int, base int64) *AgentState {
+		state.CommitInventory([]*AgentState{{PaneID: "pane-1", Agent: "claude", Status: "blocked", ApprovalPosition: position,
+			AttentionKind: "approval", Command: fmt.Sprint("request ", position)}}, base)
+		agent, _ := state.Agent("pane-1")
+		return agent
+	}
+	commit(1, state.RevisionCounter())
+	base := state.RevisionCounter()
+	state.CommitEvent("pane-1", "working", 1)
+	state.CommitEvent("pane-1", "blocked", 2)
+	current := commit(1, state.RevisionCounter())
+	if got := commit(2, base); got.BlockedEventID != current.BlockedEventID || got.Command != current.Command {
+		t.Fatalf("an older read replaced the open approval: %+v", got)
+	}
+	if got := commit(2, state.RevisionCounter()); got.BlockedEventID == current.BlockedEventID {
+		t.Fatal("the next approval of the new queue has the event of the first one")
 	}
 }
 

@@ -3,6 +3,7 @@ package coordinator
 import (
 	"fmt"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -242,6 +243,49 @@ func TestProbeHandoffAndDialogIdentity(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The probe shows the second dialog of a queue first, and Herdr then reports the same dialog as blocked.
+func TestProbedApprovalKeepsItsEventWhenReportedAsBlocked(t *testing.T) {
+	blocked := func(fixture string) *AgentState {
+		frame := liveFixture(t, fixture)
+		a := probeAgent("blocked")
+		classification := question.Classify(frame, "claude")
+		applyAttentionClassification(a, classification)
+		live, _ := question.ClassifyLive(frame, "claude")
+		a.LiveIdentity = LiveIdentity(live)
+		return a
+	}
+	s, _ := probeState(t, blocked("claude-tool-approval-first"))
+	first, _ := s.Agent("pane")
+	s.CommitEvent("pane", "idle", 1)
+	second, _ := question.ClassifyLive(liveFixture(t, "claude-tool-approval-second"), "claude")
+	if !s.CommitProbe(captureProbe(t, s, false), second, true, false, time.Unix(123, 0)) {
+		t.Fatal("not promoted")
+	}
+	probed, _ := s.Agent("pane")
+	s.CommitInventory([]*AgentState{blocked("claude-tool-approval-second")}, s.RevisionCounter())
+	reported, _ := s.Agent("pane")
+	if probed.BlockedEventID == first.BlockedEventID || reported.BlockedEventID != probed.BlockedEventID {
+		t.Fatalf("events: first %s, probed %s, reported %s", first.BlockedEventID, probed.BlockedEventID, reported.BlockedEventID)
+	}
+}
+
+func TestProbedApprovalKeepsItsEventInALongerQueue(t *testing.T) {
+	shown := liveFixture(t, "claude-tool-approval-first")
+	s, _ := probeState(t, probeAgent("working"))
+	s.CommitEvent("pane", "idle", 1)
+	commit := func(frame string) *AgentState {
+		hit, _ := question.ClassifyLive(frame, "claude")
+		s.CommitProbe(captureProbe(t, s, false), hit, true, false, time.Unix(123, 0))
+		a, _ := s.Agent("pane")
+		return a
+	}
+	first := commit(shown)
+	longer := strings.Replace(shown, "1 of 2", "1 of 3", 1)
+	if got := commit(longer); longer == shown || first.BlockedEventID == "" || got.BlockedEventID != first.BlockedEventID {
+		t.Fatalf("a longer queue started a new event: %+v after %+v", got, first)
 	}
 }
 

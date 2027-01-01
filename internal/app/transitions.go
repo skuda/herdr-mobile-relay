@@ -130,7 +130,7 @@ func (s *Server) transitionBlocked(
 			return
 		}
 		persisted, attentionRevision, ok := s.state.CommitAttentionClassification(
-			paneID, blockedEventID, paneGeneration, blockedContentRevision, classificationFromAgent(agentState), agentState.LiveIdentity, agentState.ApprovalPosition,
+			paneID, blockedEventID, paneGeneration, blockedContentRevision, classificationFromAgent(agentState), agentState.LiveIdentity,
 		)
 		if !ok {
 			return
@@ -408,7 +408,7 @@ func setAgentAttention(
 	agent.Command = classification.Command
 	agent.Options = nil
 	agent.ApprovalFingerprint = ""
-	agent.ApprovalPosition = question.ApprovalPosition(classification)
+	agent.ApprovalPosition = classification.ApprovalPosition
 	agent.Interaction = nil
 	agent.InteractionID = ""
 	switch classification.Kind {
@@ -439,6 +439,7 @@ func classificationFromAgent(agent *coordinator.AgentState) question.Classificat
 		Command:          agent.Command,
 		Options:          append([]string(nil), agent.Options...),
 		ApprovalIdentity: agent.ApprovalFingerprint,
+		ApprovalPosition: agent.ApprovalPosition,
 		Interaction:      agent.Interaction,
 	}
 }

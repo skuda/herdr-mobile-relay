@@ -352,6 +352,7 @@ for (const view of ['approval card', 'approval in the Terminal view', 'question 
     if (browserName === 'chromium') {
       const session = await page.context().newCDPSession(page);
       await session.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [point] });
+      await page.evaluate(() => document.body.click()); // a click from elsewhere while the finger is down
       await server(page, 0, { type: 'agents', agents: [dialog(3)] });
       await session.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
       await session.detach();

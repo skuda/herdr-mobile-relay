@@ -387,7 +387,10 @@ func detectApproval(p *pane, kind string) (approvalDialog, bool) {
 		}
 		menuEnd = joinClaudeLabels(menuLines, rows, width)
 		command = claudeApprovalCommand(menuLines[sourceStart:rows[0].line])
-		if position == 0 && command != "" && headerStart > latestCompleted+1 {
+		if command == "" {
+			command = lines[beforeBlanks(lines, rows[0].line)-1] // the question, never a row from above the dialog
+		}
+		if position == 0 && headerStart > latestCompleted+1 {
 			command = "… " + command // the top of the dialog is above the rows that were read
 		}
 		// A named session's input rule and task panel can end the screen below the dialog.

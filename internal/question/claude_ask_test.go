@@ -321,8 +321,12 @@ func TestClaudeApprovalRequestWithUnusualRows(t *testing.T) {
 	if len(timed.Options) != 3 || timed.Options[1] != `Yes, and don't ask again for echo "waiting for 10s" commands` {
 		t.Errorf("a choice like a finished turn ends the dialog: %q", timed.Options)
 	}
-	if bare := Classify(" make deploy\n"+strings.Repeat("\n", 15)+proceed, "claude"); bare.Command == "…" {
-		t.Error("the request is only an ellipsis")
+	earlier := "$ echo harmless\n rm -rf data\n" + strings.Repeat("\n", 15)
+	if got := Classify(earlier+proceed, "claude").Command; got != "… Do you want to proceed?" {
+		t.Errorf("request of a dialog that was not fully read = %q", got)
+	}
+	if got := Classify(earlier+top+" Bash command\n"+dashes+dashes+proceed, "claude").Command; got != "Do you want to proceed?" {
+		t.Errorf("request of a dialog without an input = %q", got)
 	}
 	blank := Classify(top+" Bash command\n"+dashes+" ls\n"+dashes+proceed+"\n      \u00a0", "claude") // no-break space
 	if !slices.Equal(blank.Options, []string{"Yes", "No"}) {

@@ -1444,7 +1444,8 @@ class RelayStore {
     for (const paneId of this.respondingValue) {
       const current = blocked.get(paneId);
       const answered = byPane.get(paneId);
-      if (!current || agentTargetsDiffer(answered, current) || answered?.event_id !== current.event_id) {
+      const nextDialog = answered?.event_id && current?.event_id && answered.event_id !== current.event_id;
+      if (!current || nextDialog || agentTargetsDiffer(answered, current)) {
         const timer = this.respondingTimers.get(paneId);
         if (timer) clearTimeout(timer);
         this.respondingTimers.delete(paneId);

@@ -69,6 +69,7 @@ var (
 	approvalPositionPattern = regexp.MustCompile(`\s{2}(\d+) of \d+$`)
 	claudeFilePattern       = regexp.MustCompile(`^(?:Create|Edit|Overwrite) file`)
 	dashedRulePattern       = regexp.MustCompile(`^╌{3,}$`)
+	newOutputPattern        = regexp.MustCompile(`^[❯›>$●⏺•⎿✻✔◻◼]`)
 	outsideDialogPattern    = regexp.MustCompile(`^[^ ╌]`) // the rows of a dialog are indented
 )
 
@@ -185,7 +186,7 @@ func Classify(text, agent string) Classification {
 func claudeRequest(dialog []string) string {
 	rows := mapLines(dialog, strings.TrimSpace)
 	first, last := slices.IndexFunc(dialog, dashedRulePattern.MatchString), lastLineMatching(dialog, dashedRulePattern)
-	if first == last {
+	if first < 1 || first == last { // no title or no input
 		return approvalCommand(rows[1:])
 	}
 	request := slices.Concat(rows[1:first], rows[first+1:last])
@@ -600,8 +601,9 @@ func joinClaudeLabels(lines []string, rows []approvalMenuRow, width int) int {
 		for _, line := range lines[end+1:] {
 			text := strings.TrimLeft(line, " ")
 			word, _, _ := strings.Cut(text, " ")
-			if len(line)-len(text) != indent || utf8.RuneCountInString(lines[end]+word)+1 < width {
-				break // the word fits on the row above, so this is not a wrapped label
+			fits := utf8.RuneCountInString(lines[end]+word)+1 < width
+			if len(line)-len(text) != indent || i == len(rows)-1 && (fits || newOutputPattern.MatchString(text)) {
+				break // below the last choice, a word that fits on the row above is newer output
 			}
 			rows[i].label = textutil.Compact(rows[i].label+" "+text, 500)
 			end++

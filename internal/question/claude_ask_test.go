@@ -2,6 +2,7 @@ package question
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 
@@ -268,6 +269,7 @@ func TestClaudeApprovalRequestWithUnusualRows(t *testing.T) {
 			"make a # Waiting for 10s make b", 2},
 		"a pipe at the end of a row": {top + " Bash command\n" + dashes + " cat a |\n  wc\n" + dashes + proceed, "cat a | wc", 1},
 		"a dialog that is not known": {top + " Read file\n secrets.txt\n" + dashes + " lines: 1-10\n" + dashes + proceed, "secrets.txt lines: 1-10", 1},
+		"no title":                   {top + dashes + " make\n" + dashes + proceed, "make", 1},
 		"a file question that wraps": {top + " Edit file\n" + dashes + " 1 $ rm -rf data\n" + dashes + " Do you want to make this edit to\n state_test.go?\n" + choices,
 			"Do you want to make this edit to state_test.go?", 1},
 		"an earlier dialog": {top + " Bash command    3 of 3\n" + dashes + " ls\n" + dashes + "● Done\n" + top + " Bash command\n" + dashes + " make\n" + dashes + proceed,
@@ -285,6 +287,13 @@ func TestClaudeApprovalRequestWithUnusualRows(t *testing.T) {
 	long := "echo " + strings.Repeat("a", 395) + " && rm -rf data" // its character 401 is a space
 	if got := Classify(top+" Bash command\n"+dashes+" "+long+"\n"+dashes+proceed, "claude").Command; len(strings.TrimSpace(got)) <= 400 {
 		t.Errorf("the phone cannot see that this request was cut: %q", got)
+	}
+	full := top + " Bash command\n make\n Do you want to proceed?\n ❯ 1. Yes\n   2. Yes, allow\n      /资料目录\n   3. No, and tell Claude"
+	if got := Classify(full, "claude").Options; !slices.Equal(got, []string{"Yes", "Yes, allow /资料目录", "No, and tell Claude"}) {
+		t.Errorf("choices with wide characters = %q", got)
+	}
+	if got := Classify(full+"\n      ✔ Done", "claude"); got.Kind == AttentionApproval {
+		t.Errorf("newer output below a full row is read as part of a choice: %q", got.Options)
 	}
 	for _, row := range []string{">", "✔ Done", "Done"} {
 		if got := Classify(top+" Bash command\n make\n"+proceed+"\n      "+row, "claude"); got.Kind == AttentionApproval {

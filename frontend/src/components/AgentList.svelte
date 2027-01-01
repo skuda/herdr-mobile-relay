@@ -445,7 +445,7 @@
         {#if blocked && !responding.has(agent.pane_id)}
           <div class="agent-actions" aria-label={`Actions for ${label}`}>
             {#if interaction && quickQuestion(interaction)}
-              {#each interaction.options as option, position (`${interaction.id}:${option.index ?? position}`)}
+              {#each interaction.options as option, position (`${agent.event_id}:${interaction.id}:${option.index ?? position}`)}
                 <Button
                   size="sm"
                   disabled={!inventoryReady}

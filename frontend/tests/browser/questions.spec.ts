@@ -322,11 +322,11 @@ for (const view of ['approval card', 'Terminal view', 'question card'] as const)
   test(`a press that began on one dialog does not answer the next: ${view}`, async ({ page, browserName }) => {
     const question = view === 'question card';
     const dialog = (position: number) => ({
-      pane_id: 'w1:p1', status: 'blocked', project: 'Queue', agent: 'claude', event_id: `event-${Math.floor(position / 2)}`, approval_fingerprint: `dialog-${position}`,
+      pane_id: 'w1:p1', status: 'blocked', project: 'Queue', agent: 'claude', event_id: `event-${question ? position : Math.floor(position / 2)}`, approval_fingerprint: `dialog-${position}`,
       ...(question ? {
         attention_kind: 'question', options: [],
         interaction: {
-          id: `dialog-${position}`, kind: 'single_select', question: 'Proceed?', submit_label: 'Submit',
+          id: 'same-question', kind: 'single_select', question: 'Proceed?', submit_label: 'Submit',
           options: [{ index: 0, label: 'Yes' }, { index: 1, label: 'No' }], question_index: 1, question_total: 1,
         },
       } : { attention_kind: 'approval', options: ['Yes', 'No'] }),

@@ -186,10 +186,10 @@ func Classify(text, agent string) Classification {
 func claudeRequest(dialog []string) string {
 	rows := mapLines(dialog, strings.TrimSpace)
 	first, last := slices.IndexFunc(dialog, dashedRulePattern.MatchString), lastLineMatching(dialog, dashedRulePattern)
-	if first < 1 || first == last { // no title or no input
+	if first == last {
 		return approvalCommand(rows[1:])
 	}
-	request := slices.Concat(rows[1:first], rows[first+1:last])
+	request := slices.Concat(rows[min(1, first):first], rows[first+1:last]) // without a title, first is 0
 	if strings.HasPrefix(rows[0], "Bash command") {
 		request = rows[first+1 : last]
 	} else if claudeFilePattern.MatchString(rows[0]) {

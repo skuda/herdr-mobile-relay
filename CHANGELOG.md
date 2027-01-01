@@ -7,9 +7,8 @@ project follows [Semantic Versioning](https://semver.org/).
 
 ### Fixed
 
-- When Claude Code asks for several approvals in a row, you can answer each of
-  them from the phone. The second answer failed with "A different response was
-  already submitted".
+- When Claude Code asks for several approvals in a row, the phone can answer the
+  later ones too. They failed with "A different response was already submitted".
 - Two Claude Code approvals that differ only near the top of a tall dialog are
   no longer taken for the same one.
 - A Claude Code approval shows what it asks for: the tool and its input, or the
